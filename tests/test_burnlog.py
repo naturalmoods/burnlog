@@ -1,3 +1,4 @@
+import csv
 import json
 import os
 import sqlite3
@@ -325,6 +326,7 @@ class BurnLogTests(unittest.TestCase):
         now = datetime(2026, 12, 31, 23, 30, tzinfo=timezone.utc)  # already 2027 in Budapest
         self.assertEqual(("2027-01-01T00:00:00+01:00", "2027-01-02T00:00:00+01:00"), _period_bounds("daily", now))
         self.assertEqual(("2027-01-01T00:00:00+01:00", "2027-02-01T00:00:00+01:00"), _period_bounds("monthly", now))
+        self.assertEqual(("2026-12-01T00:00:00+01:00", "2027-01-01T00:00:00+01:00"), _period_bounds("last-month", now))
         # Summer time starts on March 28, 2027: that month and that day have two offsets.
         march = datetime(2027, 3, 28, 12, tzinfo=timezone.utc)
         self.assertEqual(("2027-03-28T00:00:00+01:00", "2027-03-29T00:00:00+02:00"), _period_bounds("daily", march))
@@ -370,9 +372,9 @@ class BurnLogTests(unittest.TestCase):
         # From a cost-state record of Claude Code: 1.9492144 USD.
         self.assertAlmostEqual(1.9492144, _claude_cost(
             "claude-opus-5-5", 760, 14952, 2776232, 136486,
-            {"cache_creation": {"ephemeral_1h_input_tokens": 136486}}))
-        self.assertAlmostEqual(0.0125, _claude_cost("claude-haiku-4-5-20251001", 0, 0, 0, 10000))
-        self.assertAlmostEqual(0.055, _claude_cost("claude-haiku-5-5", 110000, 0, 0, 0))  # long prompt
+            {"cache_creation": {"ephemeral_1h_input_tokens": 136486}})["total"])
+        self.assertAlmostEqual(0.0125, _claude_cost("claude-haiku-4-5-20251001", 0, 0, 0, 10000)["total"])
+        self.assertAlmostEqual(0.055, _claude_cost("claude-haiku-5-5", 110000, 0, 0, 0)["total"])  # long prompt
         self.assertIsNone(_claude_cost("claude-model-a", 1, 1, 1, 1))
 
     def test_stored_claude_usage_is_priced_without_its_transcript(self):
@@ -384,6 +386,98 @@ class BurnLogTests(unittest.TestCase):
             collect_claude(store, [])
             row = store.usage("claude", "old")[0]
             self.assertEqual((25.0, "estimated"), (row["cost_total"], row["cost_provenance"]))
+
+    def claude_session(self, name, calls, **fields):
+        """calls: (minute, cache read, 1-hour cache write)"""
+        path = self.root / f"{name}.jsonl"
+        path.write_text("\n".join(json.dumps({
+            "type": "assistant", "sessionId": "chat", "cwd": str(self.repo), "gitBranch": "feature/x",
+            "timestamp": f"2026-10-{1 + minute // 1440:02}T{minute // 60 % 24:02}:{minute % 60:02}:00Z",
+            "message": {"id": f"{name}-{minute}", "model": "claude-opus-5-6", "usage": {
+                "input_tokens": 0, "output_tokens": 0, "cache_read_input_tokens": read,
+                "cache_creation_input_tokens": write, "cache_creation": {"ephemeral_1h_input_tokens": write}}},
+        } | fields) for minute, read, write in calls) + "\n")
+        return path
+
+    def report(self, *args):
+        return subprocess.run(
+            ["python3", str(SCRIPT), *args], env=os.environ | {"XDG_STATE_HOME": str(self.root / "xdg"), "TZ": "UTC"},
+            text=True, capture_output=True, check=True, cwd=self.repo).stdout
+
+    def test_why_shows_long_chats_subagents_and_expired_caches(self):
+        self.repo = self.root / "repo"
+        init_repo(self.repo)
+        main = self.claude_session("main", [
+            (720, 0, 200000),      # the first call stores the chat
+            (770, 200000, 0),      # 50 minutes: still cached
+            (840, 0, 200000),      # 70 minutes: stored again
+            (910, 0, 20000)])      # 70 minutes, but the chat was compacted
+        agent = self.claude_session("agent", [(845, 0, 50000)], agentId="a1", isSidechain=True)
+        with Store(self.root / "xdg/burnlog/burnlog.sqlite3") as store:
+            collect_claude(store, [main, agent])
+            self.assertEqual("feature/x", store.sessions()[0]["branch"])
+        why = self.report("why")
+        # 470k written at $8 and 200k read at $0.20 per million
+        self.assertRegex(why, r"Storing the chat in the cache +≈\$3\.76 +99%")
+        self.assertRegex(why, r"more than 100k tokens +≈\$3\.24")
+        self.assertRegex(why, r"subagents +≈\$0\.40")
+        self.assertRegex(why, r"in a pause \(1x\) +≈\$1\.56")  # 200k * (8 - 0.20)
+        self.assertNotIn("known", why)
+        self.assertNotIn("Not broken down", why)
+        project = self.report("current")
+        self.assertRegex(project, r"2026-10-01 15:10 +claude +claude-opus-5-6 +feature/x +670\.0k +≈\$3\.80")
+        self.assertIn("SPENT ON", project)
+
+    def test_hours_skip_breaks_and_agent_hours_add_up_every_agent(self):
+        self.repo = self.root / "repo"
+        init_repo(self.repo)
+        # An hour of work, a six-minute break and another hour; two subagents work along for half an hour each.
+        main = self.claude_session("main", [(m, 1, 0) for m in (*range(0, 61, 5), *range(66, 127, 5))])
+        agents = [self.claude_session(name, [(m, 1, 0) for m in range(0, 31, 3)], agentId=name) for name in ("a", "b")]
+        # One call four minutes after the main agent's last: nothing shows that anyone worked in between.
+        agents.append(self.claude_session("c", [(130, 1, 0)], agentId="c"))
+        with Store(self.root / "xdg/burnlog/burnlog.sqlite3") as store:
+            collect_claude(store, [main, *agents])
+        page = self.report("current")
+        self.assertRegex(page, r"COST +HOURS +AGENT HOURS\nrepo .* 2\.0 +3\.0\n")
+        self.assertRegex(page, r"2026-10-01 02:10 .* 2\.0\n")
+        self.assertRegex(self.report("projects", "--all-projects"), r"repo .* 2\.0 +3\.0\n")
+        row = next(csv.DictReader(self.report("export").splitlines()))
+        self.assertEqual(("2.0", "3.0"), (row["hours"], row["agent_hours"]))
+
+    def test_export_has_one_row_per_month_and_project(self):
+        self.repo = self.root / "my,repo"
+        init_repo(self.repo)
+        with Store(self.root / "xdg/burnlog/burnlog.sqlite3") as store:
+            collect_claude(store, self.claude_session("main", [(0, 0, 1000000), (30 * 1440, 0, 500000)]))
+            store.save_session("codex", "lost", None, None, None, None, None, [{
+                "evidence_id": "x", "timestamp": "2026-11-02T00:00:00Z", "total_tokens": 7,
+                "cost_provenance": "unavailable"}], [])
+        rows = list(csv.DictReader(self.report("export").splitlines()))
+        self.assertEqual([("2026-10", "my,repo", "1500000", "12.00", "0"), ("2026-11", "(no project)", "7", "", "7")],
+                         [(r["month"], r["project"], r["total_tokens"], r["cost_usd"], r["tokens_without_price"]) for r in rows])
+        self.assertEqual(str(self.repo.resolve()), rows[0]["repository"])
+        self.assertEqual(("0.0", "0.0"), (rows[0]["hours"], rows[0]["agent_hours"]))
+        self.assertIn(";12,00;0;0,0;0,0", self.report("export", "--decimal-comma"))
+        self.assertIn("\t12.00\t0", self.report("export", "--tabs"))
+        listed = self.report("projects", "--all-projects", "--ids").splitlines()[-1]
+        self.assertIn("my,repo", self.report("project", listed.split("\t")[1]))
+
+    def test_database_of_the_first_release_is_upgraded(self):
+        self.repo = self.root / "repo"
+        init_repo(self.repo)
+        with Store(self.database) as store:
+            collect_claude(store, self.claude_session("main", [(0, 0, 1000)]))
+            with store.db:  # as an older version left it, priced with the exact cache writes
+                store.db.execute("UPDATE usage_records SET cost_input=NULL, cost_output=NULL, cost_cache_write=NULL")
+                for table, column in (("usage_records", "thread"), ("usage_records", "cache_write_1h_tokens"),
+                                      ("sessions", "branch")):
+                    store.db.execute(f"ALTER TABLE {table} DROP COLUMN {column}")
+        with Store(self.database) as store:
+            collect_claude(store, [])  # the transcript is gone
+            row = store.usage("claude", "chat")[0]
+            self.assertAlmostEqual(0.008, row["cost_total"])
+            self.assertAlmostEqual(0.008, row["cost_cache_write"])
 
     def test_antigravity_conversations_are_collected(self):
         self.repo = self.root / "my repo"

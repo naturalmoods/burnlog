@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import csv
 import json
 import os
 import re
@@ -121,6 +122,9 @@ class Store:
         self.db.row_factory = sqlite3.Row
         self.db.execute("PRAGMA foreign_keys = ON")
         self.source_projects: dict[str, tuple[str | None, str | None]] = {}
+        self._create()
+
+    def _create(self) -> None:
         self.db.executescript(
             """
             CREATE TABLE IF NOT EXISTS projects (
@@ -198,6 +202,12 @@ class Store:
             );
             """
         )
+
+        # Columns newer than the first release. A NULL thread means it isn't known.
+        for table, column in (("usage_records", "thread TEXT"), ("usage_records", "cache_write_1h_tokens INTEGER"),
+                              ("sessions", "branch TEXT")):
+            if column.split()[0] not in {row["name"] for row in self.db.execute(f"PRAGMA table_info({table})")}:
+                self.db.execute(f"ALTER TABLE {table} ADD COLUMN {column}")
 
     def close(self) -> None:
         self.db.close()
@@ -396,6 +406,7 @@ class Store:
         updated_at: str | None,
         usage: list[dict],
         model_events: list[dict],
+        branch: str | None = None,
     ) -> int:
         """Upsert one parsed session and return the number of changed usage rows.
 
@@ -403,21 +414,24 @@ class Store:
         """
         with self.db:
             self.db.execute(
-                """INSERT INTO sessions VALUES (?, ?, ?, ?, ?, ?, ?)
+                """INSERT INTO sessions
+                   (agent, session_id, project_id, cwd, source_version, started_at, updated_at, branch)
+                   VALUES (?, ?, ?, ?, ?, ?, ?, ?)
                    ON CONFLICT(agent, session_id) DO UPDATE SET
                      project_id=COALESCE(sessions.project_id, excluded.project_id),
                      cwd=COALESCE(excluded.cwd, sessions.cwd),
+                     branch=COALESCE(excluded.branch, sessions.branch),
                      source_version=COALESCE(excluded.source_version, sessions.source_version),
                      started_at=COALESCE(sessions.started_at, excluded.started_at),
                      updated_at=MAX(COALESCE(sessions.updated_at, ''), COALESCE(excluded.updated_at, ''))""",
-                (agent, session_id, project_id, cwd, source_version, started_at, updated_at),
+                (agent, session_id, project_id, cwd, source_version, started_at, updated_at, branch),
             )
             changed = 0
             columns = (
                 "provider", "model", "timestamp", "input_tokens", "output_tokens",
                 "cache_read_tokens", "cache_write_tokens", "total_tokens", "cost_input",
                 "cost_output", "cost_cache_read", "cost_cache_write", "cost_total",
-                "cost_provenance",
+                "cost_provenance", "thread", "cache_write_1h_tokens",
             )
             assignments = ", ".join(f"{name}=excluded.{name}" for name in columns)
             differs = " OR ".join(f"usage_records.{name} IS NOT excluded.{name}" for name in columns)
@@ -497,7 +511,7 @@ def _read_jsonl(path: Path) -> tuple[list[dict], int]:
 
 
 # Raise it when a collector starts reading something new, so every file is read once more.
-_READER = 1
+_READER = 2
 
 
 def _unread(store: Store, path: Path) -> str | None:
@@ -573,36 +587,53 @@ CLAUDE_PRICES = {
 }
 
 
-def _claude_cost(model, input_tokens, output_tokens, cache_read, cache_write, raw=None) -> float | None:
-    """API list price of one call. raw is the message's usage, when the transcript still exists."""
-    prices = CLAUDE_PRICES.get(re.sub(r"(-\d{8})?(\[1m\])?$", "", model or ""))
+def _claude_prices(model: str | None) -> tuple | None:
+    return CLAUDE_PRICES.get(re.sub(r"(-\d{8})?(\[1m\])?$", "", model or ""))
+
+
+def _claude_cost(model, input_tokens, output_tokens, cache_read, cache_write, raw=None) -> dict | None:
+    """API list price of one call, by kind of token. raw is the message's usage, when the transcript still exists."""
+    prices = _claude_prices(model)
     if not prices or None in (input_tokens, output_tokens, cache_read, cache_write):
         return None
     raw = raw or {}
     base, output, read = prices
-    # shortcut: without the transcript every cache write counts as a 5-minute one, so old usage is
-    # priced a little low; store the split if exact old costs ever matter.
-    hour = min(cache_write, (raw.get("cache_creation") or {}).get("ephemeral_1h_input_tokens") or 0)
-    cost = (input_tokens * base + output_tokens * output + cache_read * read
-            + (cache_write - hour) * base * 1.25 + hour * base * 2) / 1e6
+    # shortcut: without the transcript every cache write counts as a 5-minute one, so usage stored
+    # before 2026-12 is priced a little low; its split is gone.
+    hour = min(cache_write, _hour_writes(raw) or 0)
+    factor = 1e-6
     if "haiku-5-5" in model and input_tokens + cache_read + cache_write > 100_000:
-        cost *= 5
+        factor *= 5
     if raw.get("speed") == "fast":
-        cost *= 2
+        factor *= 2
     if raw.get("inference_geo") == "us":
-        cost *= 1.1
-    return cost + ((raw.get("server_tool_use") or {}).get("web_search_requests") or 0) * 0.01
+        factor *= 1.1
+    cost = {"input": input_tokens * base * factor, "output": output_tokens * output * factor,
+            "cacheRead": cache_read * read * factor,
+            "cacheWrite": ((cache_write - hour) * 1.25 + hour * 2) * base * factor}
+    searches = (raw.get("server_tool_use") or {}).get("web_search_requests") or 0
+    return cost | {"total": sum(cost.values()) + searches * 0.01}
+
+
+def _hour_writes(raw: dict) -> int | None:
+    return (raw.get("cache_creation") or {}).get("ephemeral_1h_input_tokens")
 
 
 def _price_stored_claude(store: Store) -> None:
-    """Price usage stored before BurnLog knew prices, whose transcript may be gone."""
+    """Price usage stored before BurnLog knew prices or their parts, whose transcript may be gone."""
     rows = store.db.execute(
-        """SELECT rowid, model, input_tokens, output_tokens, cache_read_tokens, cache_write_tokens
-           FROM usage_records WHERE agent='claude' AND cost_total IS NULL""").fetchall()
-    costs = [(cost, row[0]) for row in rows if (cost := _claude_cost(*row[1:])) is not None]
+        """SELECT rowid, cost_total, model, input_tokens, output_tokens, cache_read_tokens, cache_write_tokens
+           FROM usage_records WHERE agent='claude' AND cost_input IS NULL""").fetchall()
+    costs = []
+    for rowid, total, *call in rows:
+        if cost := _claude_cost(*call):
+            if total is not None:  # priced from its transcript, with the exact cache writes
+                cost |= {"total": total, "cacheWrite": total - cost["input"] - cost["output"] - cost["cacheRead"]}
+            costs.append((cost["input"], cost["output"], cost["cacheRead"], cost["cacheWrite"], cost["total"], rowid))
     with store.db:
         store.db.executemany(
-            "UPDATE usage_records SET cost_total=?, cost_provenance='estimated' WHERE rowid=?", costs)
+            """UPDATE usage_records SET cost_input=?, cost_output=?, cost_cache_read=?, cost_cache_write=?,
+               cost_total=?, cost_provenance='estimated' WHERE rowid=?""", costs)
 
 
 def _usage(evidence_id: str, provider=None, model=None, timestamp=None, **values) -> dict:
@@ -676,6 +707,7 @@ def collect_codex(store: Store, paths=None) -> dict:
         result["usage_changed"] += store.save_session(
             "codex", str(session_id), project, cwd, meta.get("cli_version"), meta.get("timestamp"),
             max((r.get("timestamp") or "" for r in rows), default=None), usage, events,
+            (meta.get("git") or {}).get("branch"),
         )
         result["sessions"] += 1
         _mark_read(store, path, stamp, project)
@@ -721,7 +753,9 @@ def collect_claude(store: Store, paths=None) -> dict:
                 # Anthropic input_tokens excludes cache tokens, so the four parts add up.
                 total_tokens=_sum_known(raw.get("input_tokens"), raw.get("output_tokens"),
                                         raw.get("cache_read_input_tokens"), raw.get("cache_creation_input_tokens")),
-            ) | ({} if cost is None else {"cost_total": cost, "cost_provenance": "estimated"}))
+                cost=cost,
+            ) | {"cost_provenance": "estimated" if cost else "unavailable",
+                 "thread": row.get("agentId") or "", "cache_write_1h_tokens": _hour_writes(raw)})
             if model and model != previous_model:
                 events.append({"evidence_id": f"message:{evidence}", "model": model,
                                "timestamp": row.get("timestamp")})
@@ -734,6 +768,7 @@ def collect_claude(store: Store, paths=None) -> dict:
             "claude", str(session_id), project, cwd, first.get("version"), started,
             max((r.get("timestamp") or "" for r in assistants), default=None),
             _without_copies(store, "claude", str(session_id), started, usage), events,
+            next((r["gitBranch"] for r in reversed(assistants) if r.get("gitBranch") not in (None, "", "HEAD")), None),
         )
         result["sessions"] += 1
         _mark_read(store, path, stamp, project)
@@ -861,8 +896,10 @@ def _period_bounds(period: str, now: datetime | None = None) -> tuple[str | None
         return None, None
     # Without a time zone until the end: the offset can differ between the two boundaries.
     start = (now or datetime.now(timezone.utc)).astimezone().replace(tzinfo=None, hour=0, minute=0, second=0, microsecond=0)
-    if period == "monthly":
+    if period in ("monthly", "last-month"):
         start = start.replace(day=1)
+        if period == "last-month":
+            start = (start - timedelta(days=1)).replace(day=1)
         end = (start + timedelta(days=32)).replace(day=1)
     else:
         end = start + timedelta(days=1)
@@ -990,19 +1027,25 @@ def _usage_cells(row: dict) -> list:
             _human(cache), _cost_cell(row)]
 
 
-def _print_pretty(labels: list[str], label_styles: list[str], rows: list[tuple]) -> None:
-    """rows: (sort_total, label_cells, usage_row), colored on a terminal."""
+def _print_pretty(labels: list[str], label_styles: list[str], rows: list[tuple], ids: list[str] | None = None,
+                  hours: list[tuple[float, float]] | None = None) -> None:
+    """rows: (sort_total, label_cells, usage_row), colored on a terminal. ids go after a tab, for the mod."""
     color = sys.stdout.isatty() and not os.environ.get("NO_COLOR")
     paint = (lambda code, text: f"\033[{code}m{text}\033[0m") if color else (lambda _code, text: text)
     headers = [*labels, "TOTAL", "INPUT", "OUTPUT", "CACHE", "COST"]
     styles = [*label_styles, "1;33", "32", "35", "2", "1;32"]
     table = [[*cells, *_usage_cells(usage)] for _total, cells, usage in rows]
+    if hours is not None:
+        headers += ["HOURS", "AGENT HOURS"]
+        styles += ["36", "2"]
+        table = [[*cells, *(f"{value:.1f}" for value in pair)] for cells, pair in zip(table, hours)]
     widths = [max([len(h)] + [len(r[i]) for r in table]) for i, h in enumerate(headers)]
     left = len(labels)
     fit = lambda i, v, w: v.ljust(w) if i < left else v.rjust(w)
     print(paint("1", "  ".join(fit(i, h, w) for i, (h, w) in enumerate(zip(headers, widths)))))
-    for r in table:
-        print("  ".join(paint(st, fit(i, v, w)) for i, (v, w, st) in enumerate(zip(r, widths, styles))))
+    for n, r in enumerate(table):
+        print("  ".join(paint(st, fit(i, v, w)) for i, (v, w, st) in enumerate(zip(r, widths, styles)))
+              + (f"\t{ids[n]}" if ids else ""))
 
 
 def _visible_projects(store: Store, show_all: bool, show_open: bool) -> tuple[list[dict], bool]:
@@ -1035,19 +1078,30 @@ def _print_period(store: Store, period: str, projects: list[dict] | None = None)
         label = "all time"
     else:
         first, last = start[:10], (datetime.fromisoformat(end) - timedelta(days=1)).date().isoformat()
-        label = "this month" if period == "monthly" else "today"
+        label = {"monthly": "this month", "last-month": "last month", "daily": "today"}[period]
     dates = first if first == last else f"{first} to {last}"
     print(f"Period: {label}, {dates}\n" if first else f"Period: {label}\n")
 
 
-_HISTORY_STEPS = {"all-time": ("MONTH", "%Y-%m"), "monthly": ("DAY", "%Y-%m-%d"), "daily": ("HOUR", "%H:00")}
+def _print_table(headers: tuple, rows: list[tuple], left: int = 1) -> None:
+    """Align the first columns left, the others right, and a last column without a header as it is."""
+    widths = [max(map(len, column)) for column in zip(headers, *rows)]
+    for row in (headers, *rows):
+        print("  ".join(cell.ljust(width) if i < left or not headers[i] else cell.rjust(width)
+                        for i, (cell, width) in enumerate(zip(row, widths))).rstrip())
+
+
+def _bar(value: float, most: float) -> str:
+    return "█" * max(1, round(40 * value / most))
+
+
+_HISTORY_STEPS = {"all-time": ("MONTH", "%Y-%m"), "monthly": ("DAY", "%Y-%m-%d"),
+                  "last-month": ("DAY", "%Y-%m-%d"), "daily": ("HOUR", "%H:00")}
 
 
 def _print_history(store: Store, period: str, project_id: str | None = None) -> None:
     """Usage over time in local months, days or hours, with a bar for the tokens."""
-    where, params = _where_period(period)
-    if project_id:
-        where, params = where + " AND s.project_id=?", [*params, project_id]
+    where, params = _scope(period, project_id)
     header, step = _HISTORY_STEPS[period]
     rows = [dict(row) for row in store.db.execute(
         f"""SELECT strftime('{step}', datetime(u.timestamp), 'localtime') AS step,
@@ -1058,24 +1112,163 @@ def _print_history(store: Store, period: str, project_id: str | None = None) -> 
         print("No usage in this period.")
         return
     most = max(row["total_tokens"] for row in rows)
-    cells = [(row["step"], _human(row["total_tokens"]), _cost_cell(row)) for row in rows]
-    widths = [max(len(value) for value in column) for column in zip((header, "TOTAL", "COST"), *cells)]
-    print(f"{header:<{widths[0]}}  {'TOTAL':>{widths[1]}}  {'COST':>{widths[2]}}")
-    for row, (name, total, cost) in zip(rows, cells):
-        bar = "█" * max(1, round(40 * row["total_tokens"] / most))
-        print(f"{name:<{widths[0]}}  {total:>{widths[1]}}  {cost:>{widths[2]}}  {bar}")
+    _print_table((header, "TOTAL", "COST", ""), [
+        (row["step"], _human(row["total_tokens"]), _cost_cell(row), _bar(row["total_tokens"], most)) for row in rows])
 
 
-def _print_projects(store: Store, period: str, show_all: bool, show_open: bool) -> None:
+def _scope(period: str, project_id: str | None) -> tuple[str, list[str]]:
+    where, params = _where_period(period)
+    return (where + " AND s.project_id=?", [*params, project_id]) if project_id else (where, params)
+
+
+_PAUSE = 300  # seconds without a call that count as a break; matches Claude Code's own turn times
+
+
+def _hours(store: Store, period: str, key: str, project_id: str | None = None) -> dict[str, tuple[float, float]]:
+    """Per key (an SQL expression): hours in which any agent worked, and the hours of every agent
+    and subagent added up. Time between two calls counts when it is shorter than a break."""
+    where, params = _scope(period, project_id)
+    rows = store.db.execute(
+        f"""SELECT key, start, at FROM (
+              SELECT key, at, LAG(at) OVER (PARTITION BY key, agent, session_id, thread ORDER BY at) AS start
+              FROM (SELECT {key} AS key, u.agent, u.session_id, COALESCE(u.thread, '') AS thread,
+                           ROUND(julianday(u.timestamp) * 86400, 3) AS at
+                    FROM usage_records u JOIN sessions s ON s.agent=u.agent AND s.session_id=u.session_id
+                    WHERE u.total_tokens > 0 AND u.timestamp IS NOT NULL{where}))
+            WHERE at - start <= {_PAUSE} ORDER BY key, start""", params)
+    hours, last, covered = {}, None, 0.0
+    for key, start, end in rows:
+        if key != last:
+            last, covered = key, 0.0
+        project, agents = hours.get(key, (0.0, 0.0))
+        hours[key] = project + max(0.0, end - max(start, covered)) / 3600, agents + (end - start) / 3600
+        covered = max(covered, end)
+    return hours
+
+
+def _expired_caches(store: Store, where: str, params: list[str]) -> tuple[int, float]:
+    """Claude calls that had to store the chat again after a pause: how many, and what that cost
+    over reading it from the cache."""
+    rows = store.db.execute(
+        f"""SELECT u.model, u.cache_write_tokens AS written, u.cost_cache_write AS cost FROM (
+              SELECT *, LAG(model) OVER thread AS last_model, LAG(timestamp) OVER thread AS last_timestamp,
+                     LAG(input_tokens + cache_read_tokens + cache_write_tokens) OVER thread AS last_prompt
+              FROM usage_records WHERE agent='claude' AND thread IS NOT NULL AND model <> '<synthetic>'
+              WINDOW thread AS (PARTITION BY session_id, thread ORDER BY datetime(timestamp), rowid)) u
+            JOIN sessions s ON s.agent=u.agent AND s.session_id=u.session_id
+            WHERE u.model=u.last_model AND u.cost_cache_write IS NOT NULL
+              AND u.cache_write_tokens > 0.5 * u.last_prompt AND u.cache_read_tokens < 0.5 * u.last_prompt
+              AND (julianday(u.timestamp) - julianday(u.last_timestamp)) * 86400 >
+                  CASE WHEN u.cache_write_1h_tokens > 0 THEN 3600 ELSE 300 END{where}""", params).fetchall()
+    return len(rows), sum(row["cost"] - row["written"] * _claude_prices(row["model"])[2] / 1e6 for row in rows)
+
+
+def _print_why(store: Store, period: str, project_id: str | None = None) -> bool:
+    """What the known costs were spent on. Returns whether there was anything to show."""
+    where, params = _scope(period, project_id)
+    source = f"""FROM usage_records u JOIN sessions s ON s.agent=u.agent AND s.session_id=u.session_id
+                 WHERE u.cost_total IS NOT NULL{where}"""
+    row = store.db.execute(
+        f"""SELECT SUM(u.cost_total) AS total, MAX(u.cost_provenance='estimated') AS estimated,
+                   SUM(u.cost_cache_read) AS read, SUM(u.cost_cache_write) AS written,
+                   SUM(u.cost_output) AS output, SUM(u.cost_input) AS input,
+                   SUM(CASE WHEN COALESCE(u.input_tokens, 0) + COALESCE(u.cache_read_tokens, 0)
+                                 + COALESCE(u.cache_write_tokens, 0) > 100000 THEN u.cost_total END) AS long,
+                   SUM(CASE WHEN u.thread <> '' THEN u.cost_total END) AS subagents,
+                   MAX(u.agent='claude' AND u.thread IS NULL) AS incomplete,
+                   date(MIN(CASE WHEN u.thread IS NOT NULL THEN datetime(u.timestamp) END), 'localtime') AS known
+            {source}""", params).fetchone()
+    if (row["total"] or 0) < 0.005:
+        return False
+    expired, expired_cost = _expired_caches(store, where, params)
+    sign = "≈" if row["estimated"] else ""
+
+    def table(header: str, parts: list[tuple[str, float | None]]) -> None:
+        _print_table((header, "COST", "SHARE", ""), [
+            (name, f"{sign}${cost:.2f}", f"{cost / row['total']:.0%}", _bar(cost, row["total"]))
+            for name, cost in parts if cost and cost >= 0.005])
+
+    kinds = [("Reading the chat so far from the cache", row["read"]), ("Storing the chat in the cache", row["written"]),
+             ("Answers and thinking", row["output"]), ("Input outside the cache", row["input"])]
+    kinds.append(("Not broken down", row["total"] - sum(cost or 0 for _name, cost in kinds)))
+    table("SPENT ON", kinds)
+    causes = [("Requests with more than 100k tokens", row["long"]), ("Claude Code subagents", row["subagents"]),
+              (f"Claude Code cache expired in a pause ({expired}x)", expired_cost)]
+    if any(cost and cost >= 0.005 for _name, cost in causes):
+        print()
+        table("OF THAT", causes)
+        if expired:
+            print("After a long pause, a new chat costs less than continuing a long one.")
+        if row["incomplete"]:
+            print(f"Subagents and pauses are known from {row['known']}." if row["known"]
+                  else "Subagents and pauses aren't known for this period.")
+    return True
+
+
+def _print_sessions(store: Store, period: str, project_id: str) -> None:
+    """The ten costliest sessions of a project."""
+    where, params = _scope(period, project_id)
+    rows = [dict(row) for row in store.db.execute(
+        f"""SELECT s.agent, s.session_id, s.branch, SUM(u.total_tokens) AS total_tokens, {_COST_COLUMNS},
+                   strftime('%Y-%m-%d %H:%M', MAX(datetime(u.timestamp)), 'localtime') AS last_used
+            FROM usage_records u JOIN sessions s ON s.agent=u.agent AND s.session_id=u.session_id
+            WHERE 1{where} GROUP BY s.agent, s.session_id HAVING SUM(u.total_tokens) > 0
+            ORDER BY COALESCE(SUM(u.cost_total), 0) DESC, total_tokens DESC LIMIT 10""", params)]
+    for row in rows:
+        row["model"] = store.db.execute(
+            """SELECT model FROM usage_records WHERE agent=? AND session_id=?
+               GROUP BY model ORDER BY SUM(total_tokens) DESC LIMIT 1""", (row["agent"], row["session_id"])).fetchone()[0]
+    clip = lambda text: text if len(text) <= 28 else text[:27] + "…"
+    hours = _hours(store, period, "u.agent || ' ' || u.session_id", project_id)
+    _print_table(("COSTLIEST SESSIONS", "AGENT", "MODEL", "BRANCH", "TOTAL", "COST", "HOURS"), [
+        (row["last_used"], row["agent"], row["model"] or "?", clip(row["branch"] or "-"),
+         _human(row["total_tokens"]), _cost_cell(row),
+         f"{hours.get(row['agent'] + ' ' + row['session_id'], (0, 0))[0]:.1f}") for row in rows], left=4)
+
+
+def _export(store: Store, period: str, tabs: bool, decimal_comma: bool) -> None:
+    """One CSV row per month and project."""
+    where, params = _where_period(period)
+    out = csv.writer(sys.stdout, delimiter="\t" if tabs else ";" if decimal_comma else ",", lineterminator="\n")
+    out.writerow(("month", "project", "repository", "total_tokens", "input_tokens", "output_tokens",
+                  "cache_read_tokens", "cache_write_tokens", "cost_usd", "tokens_without_price", "hours", "agent_hours"))
+    number = lambda value, digits: f"{value:.{digits}f}".replace(".", "," if decimal_comma else ".")
+    hours = _hours(store, period, "strftime('%Y-%m', datetime(u.timestamp), 'localtime') || COALESCE(s.project_id, '')")
+    rows = store.db.execute(
+        f"""SELECT strftime('%Y-%m', datetime(u.timestamp), 'localtime') AS month, s.project_id,
+                   SUM(u.total_tokens), SUM(u.input_tokens), SUM(u.output_tokens), SUM(u.cache_read_tokens),
+                   SUM(u.cache_write_tokens), SUM(u.cost_total),
+                   SUM(CASE WHEN u.cost_total IS NULL THEN u.total_tokens ELSE 0 END)
+            FROM usage_records u JOIN sessions s ON s.agent=u.agent AND s.session_id=u.session_id
+            WHERE month IS NOT NULL{where} GROUP BY month, s.project_id HAVING SUM(u.total_tokens) > 0
+            ORDER BY month, SUM(u.cost_total) DESC, SUM(u.total_tokens) DESC""", params).fetchall()
+    for month, project_id, *tokens, cost, unpriced in rows:
+        out.writerow((month, _project_name(store, project_id) if project_id else "(no project)",
+                      _repository(store, project_id), *tokens,
+                      "" if cost is None else number(cost, 2), unpriced,
+                      *(number(value, 1) for value in hours.get(month + (project_id or ""), (0, 0)))))
+
+
+def _repository(store: Store, project_id: str | None) -> str | None:
+    row = store.db.execute(
+        """SELECT value FROM (SELECT value, 0 AS rank, '' AS seen FROM aliases WHERE project_id=:id AND kind='git-remote'
+                              UNION ALL SELECT path, 1, last_seen FROM locations WHERE project_id=:id)
+           ORDER BY rank, seen DESC, value LIMIT 1""", {"id": project_id}).fetchone()
+    return row and row[0]
+
+
+def _print_projects(store: Store, period: str, show_all: bool, show_open: bool, ids: bool = False) -> None:
     projects, filtered = _visible_projects(store, show_all, show_open)
     _print_period(store, period, projects)
     rows = []
     for project in projects:
         totals = _totals(store, project["id"], period)
         usage = totals[0] if totals else {}
-        rows.append((usage.get("total_tokens", 0), [project["name"]], usage))
+        rows.append((usage.get("total_tokens", 0), [project["name"]], usage, project["id"]))
     rows.sort(key=lambda item: -(item[0] or 0))
-    _print_pretty(["PROJECT"], ["1;36"], rows)
+    hours = _hours(store, period, "s.project_id")
+    _print_pretty(["PROJECT"], ["1;36"], [row[:3] for row in rows], [row[3] for row in rows] if ids else None,
+                  [hours.get(row[3], (0, 0)) for row in rows])
     _footer(filtered, not rows, show_open)
 
 
@@ -1102,13 +1295,18 @@ def _print_project(store: Store, project: dict, period: str) -> None:
     totals = _totals(store, project["id"], period)
     usage = totals[0] if totals else {}
     _print_period(store, period, [project])
-    _print_pretty(["PROJECT"], ["1;36"], [(0, [project["name"]], usage)])
+    _print_pretty(["PROJECT"], ["1;36"], [(0, [project["name"]], usage)],
+                  hours=[_hours(store, period, "s.project_id", project["id"]).get(project["id"], (0, 0))])
     models = [(row["total_tokens"], [row["agent"], row["model"] or "?"], row)
               for row in _totals(store, project["id"], period, True) if _real_usage(row)]
     if models:
         models.sort(key=lambda item: -(item[0] or 0))
         print()
         _print_pretty(["AGENT", "MODEL"], ["34", "37"], models)
+        print()
+        if _print_why(store, period, project["id"]):
+            print()
+        _print_sessions(store, period, project["id"])
         print()
         _print_history(store, period, project["id"])
 
@@ -1120,6 +1318,7 @@ def _add_period(parser: argparse.ArgumentParser) -> None:
     periods = parser.add_mutually_exclusive_group()
     periods.add_argument("--daily", dest="period", action="store_const", const="daily")
     periods.add_argument("--monthly", dest="period", action="store_const", const="monthly")
+    periods.add_argument("--last-month", dest="period", action="store_const", const="last-month")
     periods.add_argument("--all-time", dest="period", action="store_const", const="all-time")
     parser.set_defaults(period="all-time")
 
@@ -1127,12 +1326,16 @@ def _add_period(parser: argparse.ArgumentParser) -> None:
 def _parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description="Persistent local AI usage by project")
     commands = parser.add_subparsers(dest="command", required=True)
-    for name in ("projects", "current", "models", "history"):
+    for name in ("projects", "current", "models", "history", "why", "export"):
         _add_period(commands.add_parser(name))
     for name in ("projects", "models"):
         scope = commands.choices[name].add_mutually_exclusive_group()
         scope.add_argument("--all-projects", action="store_true")
         scope.add_argument("--open-projects", action="store_true", help="only projects open in Herdr (default inside Herdr)")
+    commands.choices["projects"].add_argument("--ids", action="store_true", help=argparse.SUPPRESS)
+    commands.choices["export"].add_argument("--tabs", action="store_true", help="tab-separated, for pasting")
+    commands.choices["export"].add_argument("--decimal-comma", action="store_true",
+                                            help="12,34 and semicolons, as Excel expects in many languages")
     project = commands.add_parser("project")
     project.add_argument("name")
     _add_period(project)
@@ -1151,12 +1354,18 @@ def main(argv: list[str] | None = None) -> int:
                             if getattr(args, name) is not None}
                 print(json.dumps(collect_all(store, supplied or None), sort_keys=True))
             elif args.command == "projects":
-                _print_projects(store, args.period, args.all_projects, args.open_projects)
+                _print_projects(store, args.period, args.all_projects, args.open_projects, args.ids)
             elif args.command == "models":
                 _print_models(store, args.period, args.all_projects, args.open_projects)
             elif args.command == "history":
                 _print_period(store, args.period)
                 _print_history(store, args.period)
+            elif args.command == "why":
+                _print_period(store, args.period)
+                if not _print_why(store, args.period):
+                    print("No usage with a known cost in this period.")
+            elif args.command == "export":
+                _export(store, args.period, args.tabs, args.decimal_comma)
             else:
                 project = (_select_project(store, args.name) if args.command == "project"
                            else {"id": store.resolve_project(Path.cwd())})

@@ -33,10 +33,12 @@ The same reports work from a shell, in the cloned folder:
 ./burnlog projects --monthly
 ./burnlog models --all-projects
 ./burnlog history --monthly
+./burnlog why --monthly
+./burnlog export --last-month > burnlog.csv
 ./burnlog project my-repository
 ```
 
-`--daily` and `--monthly` are the current day and month in the machine's time zone; the default is `--all-time`. Every report starts with the dates it covers. `history` shows a month by days, a day by hours, and all time by months.
+`--daily` and `--monthly` are the current day and month, and `--last-month` the one before, in the machine's time zone; the default is `--all-time`. Every report starts with the dates it covers. `history` shows a month by days, a day by hours, and all time by months.
 
 In a Herdr terminal, `projects` and `models` list only projects open in Herdr; `--all-projects` lists every Git project (plain folders show only while open).
 
@@ -61,13 +63,42 @@ A `+` after a cost means that some of the usage has no price, so the real figure
 
 The Claude estimate covers cache reads and writes, web searches, long Haiku 5.5 prompts and fast mode. Usage collected by an older BurnLog whose transcript is gone is priced as if every cache write were a 5-minute one, so it can be a little low. Claude Code also makes a few calls that it doesn't write to the transcript; its own session cost includes them, BurnLog's doesn't. The prices are in `CLAUDE_PRICES` in `burnlog.py`; a model that isn't there shows `?`.
 
+## Hours
+
+- **HOURS**: how long agents worked on the project. When several work at once, the time counts once.
+- **AGENT HOURS**: the time of every agent and Claude Code subagent added up. More than HOURS means they worked in parallel.
+
+This is the agents' time, not yours, and an estimate: the time between two calls counts if it is at most 5 minutes. A longer break doesn't count, and neither does a single step that takes longer, such as a long test run. For Claude Code the result is close to the turn times it records itself.
+
+Subagents count separately only from sessions whose transcript still existed when this was first collected.
+
+## Why it costs that much
+
+The Why view, also part of every project's page, splits the known costs in two ways.
+
+**Spent on** adds up to the whole cost. An agent sends the whole chat with every request; most of it is read from the provider's cache at a low price, and whatever is new is stored there at a higher one.
+
+**Of that** picks out three causes. They overlap, so they don't add up:
+
+- Requests with more than 100k tokens: the work done in long chats.
+- Claude Code subagents.
+- Claude Code cache expired in a pause: the chat was continued after its cache had expired (an hour on a subscription, 5 minutes otherwise), so all of it had to be stored again. The amount is what that cost over reading it from the cache.
+
+Subagents and pauses are known only for sessions whose transcript still existed when a BurnLog with this view first collected them; the report says from when.
+
+## Monthly table
+
+`export` writes one row per month and project: tokens, cost in dollars, the tokens that have no price, and hours. Usage without a project is in the row `(no project)`, so the rows add up to everything.
+
+It writes CSV with commas and decimal points. `--decimal-comma` writes `12,34` and semicolons, which Excel expects in many languages; `--tabs` separates with tabs. In the dialog, "Copy monthly table" or `C` puts the tab-separated table of the chosen period on the clipboard, with the decimal sign your computer uses.
+
 ## Storage and privacy
 
 History is stored in `$XDG_STATE_HOME/burnlog/burnlog.sqlite3` (normally `~/.local/state/burnlog/burnlog.sqlite3`) and kept until you delete it. Collecting again updates records instead of duplicating them. Usage whose folder is missing or unknown isn't assigned to a project.
 
 BurnLog reads the local session files of Codex, Claude Code, Pi and Antigravity, and Antigravity's list of conversations for their folders. It stores:
 
-- session and record IDs, timestamps, agent and model names, source versions
+- session and record IDs, timestamps, agent and model names, branch names, source versions
 - token counts, and recorded or estimated costs
 - what identifies the repository, local checkout paths, and the paths of the session files it has read
 
