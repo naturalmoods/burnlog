@@ -1,0 +1,6 @@
+[Unit]
+Description=Collect local AI token usage into BurnLog
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/env python3 %h/.config/herdr-app/mods/burnlog/burnlog.py collect

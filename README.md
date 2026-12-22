@@ -1,92 +1,69 @@
-# Herdr BurnLog
+# BurnLog
 
-BurnLog keeps local, project-based token and recorded-cost history for Herdr-managed agents. It is a dependency-free Python/SQLite collector with CLI reports and Herdr popup panes.
+Local token and cost history for your coding agents, by project and model, as a dialog in the [Herdr app](https://github.com/herdrdev/herdr-app). It reads the session files Codex, Claude Code and Pi already write, and keeps its own SQLite copy after those files are gone.
 
-## Requirements and compatibility
+![BurnLog](preview.png)
 
-- Python 3.10 or newer (standard library only)
-- Git, for repository identity
-- Herdr 0.9.1 or newer for plugin integration
+This is the successor of [herdr-burnlog](https://github.com/naturalmoods/herdr-burnlog), the plugin for the older `herdr` terminal program.
+
+## Requirements
+
+- Python 3.10 or newer (standard library only) and Git
+- The Herdr app with herdr-core 0.1.18 or newer; older cores report the folder a terminal started in, so "Open projects" can be off
 - Linux or macOS
 
-CI is configured for Python 3.10 and 3.14 on Ubuntu, plus Python 3.14 on macOS. The current local release check used Python 3.14.7, Herdr 0.9.1, and Linux x86_64. See [GitHub Actions](https://github.com/naturalmoods/herdr-burnlog/actions) for current CI results.
-
-Verified source formats are Codex CLI 0.153.4–0.157.1, Claude Code 2.1.220–2.1.282, and Pi session format 3. OpenCode is not supported because no real local format sample was available.
+Tested on Linux with Herdr 0.1.21 and herdr-core 0.1.23. Verified source formats are Codex CLI 0.153.4–0.157.1, Claude Code 2.1.220–2.1.282, and Pi session format 3.
 
 ## Install
 
-Install from [naturalmoods/herdr-burnlog](https://github.com/naturalmoods/herdr-burnlog):
-
 ```sh
-herdr plugin install naturalmoods/herdr-burnlog --yes
+git clone https://github.com/naturalmoods/burnlog
+cp -r burnlog/mods/burnlog ~/.config/herdr-app/mods/
 ```
 
-For local development, from this checkout:
+Then add the key from [keys.json](keys.json) to the `global` section of `~/.config/herdr-app/keys.json`:
 
-```sh
-herdr plugin link --enabled "$PWD"
+```json
+"ctrl-alt-b": "mod.open:burnlog"
 ```
 
-Herdr installs are global to the current user and available in every Herdr session. `install` clones a GitHub repository into Herdr-managed plugin data; `link` registers this existing checkout and does not copy or build it.
+### Daily collection
 
-Uninstall a published install by plugin ID or by its original GitHub source:
-
-```sh
-herdr plugin uninstall herdr-burnlog
-# or: herdr plugin uninstall naturalmoods/herdr-burnlog
-```
-
-Unlink a development checkout without deleting it:
+Opening the dialog collects new usage. Claude Code deletes transcripts after 30 days by default, so if you may go longer without opening it, add the timer (systemd):
 
 ```sh
-herdr plugin unlink herdr-burnlog
+mkdir -p ~/.config/systemd/user
+cp burnlog/contrib/burnlog.{service,timer} ~/.config/systemd/user/
+systemctl --user daemon-reload
+systemctl --user enable --now burnlog.timer
 ```
 
-Herdr 0.9.1 preserves plugin config and state on both uninstall and unlink. A GitHub-managed uninstall removes only the managed source checkout. BurnLog history therefore survives reinstall; delete `burnlog.sqlite3` from BurnLog's Herdr plugin state directory separately only when you intend to erase the history.
+### Coming from herdr-burnlog
+
+Copy the old history once, before the first start. The format is the same:
+
+```sh
+mkdir -p ~/.local/state/burnlog
+sqlite3 ~/.local/state/herdr/plugins/herdr-burnlog/burnlog.sqlite3 ".backup $HOME/.local/state/burnlog/burnlog.sqlite3"
+```
 
 ## Use
 
-![burnlog current](assets/current.png)
+`Ctrl+Alt+B` opens the dialog on the focused terminal's project. Left and Right switch between the current project, open projects, all projects and models; Esc closes it.
 
-![burnlog models --all-projects](assets/models.png)
+The same reports work from a shell:
 
 ```sh
 ./burnlog collect
-./burnlog projects --all-time
 ./burnlog current --daily
-./burnlog models --monthly
-./burnlog project my-repository --all-time
-
-herdr plugin pane open --plugin herdr-burnlog --entrypoint current --focus
-herdr plugin pane open --plugin herdr-burnlog --entrypoint projects --focus
-herdr plugin pane open --plugin herdr-burnlog --entrypoint models --focus
+./burnlog projects --monthly
+./burnlog models --all-projects
+./burnlog project my-repository
 ```
 
-Popup reports stay open until you press Enter, including when an error is shown.
+`--daily` and `--monthly` are the current UTC day and month; the default is `--all-time`. In a Herdr terminal, `projects` and `models` list only projects open in Herdr; `--all-projects` lists every Git project (plain folders show only while open).
 
-To open BurnLog with your Herdr prefix (`prefix+b`: current project with its models; `prefix+shift+b`: all projects), add to `~/.config/herdr/config.toml` and run `herdr server reload-config`:
-
-```toml
-[[keys.command]]
-key = "prefix+b"
-type = "plugin_action"
-command = "herdr-burnlog.open"
-description = "BurnLog current project"
-
-[[keys.command]]
-key = "prefix+shift+b"
-type = "plugin_action"
-command = "herdr-burnlog.open-all"
-description = "BurnLog all projects"
-```
-
-`python3 burnlog.py` is equivalent to `./burnlog`. `--daily` is the current UTC day and `--monthly` the current UTC month; the default is `--all-time`. Inside Herdr, `projects` and `models` list only projects with an open pane; `--all-projects` lists every Git project (plain folders show only while open).
-
-Direct CLI data is stored at `$XDG_STATE_HOME/herdr-burnlog/burnlog.sqlite3` (normally `~/.local/state/herdr-burnlog/burnlog.sqlite3`). Herdr supplies a separate plugin state directory when it launches BurnLog. To make direct commands use the linked plugin database on the tested Linux setup:
-
-```sh
-export HERDR_PLUGIN_STATE_DIR="${XDG_STATE_HOME:-$HOME/.local/state}/herdr/plugins/herdr-burnlog"
-```
+History is stored in `$XDG_STATE_HOME/burnlog/burnlog.sqlite3` (normally `~/.local/state/burnlog/burnlog.sqlite3`).
 
 A `?` total means at least one contributing source record lacks that value. Token categories are reported separately; they are not added together because source semantics differ.
 
@@ -96,34 +73,27 @@ BurnLog reads local Codex, Claude Code, and Pi JSONL session files. It stores se
 
 The SQLite history is retained indefinitely until the user deletes it. Collection is idempotent, so rescans and restarts update stable evidence rather than duplicating it. Missing or untrusted source cwd remains unattributed.
 
-Treat the database as private: local paths and repository remotes can still reveal sensitive project names. Herdr plugins run unsandboxed as the current user; inspect the manifest and code before installing.
+Treat the database as private: local paths and repository remotes can still reveal sensitive project names. Herdr mods run unsandboxed as the current user; read the code before installing.
 
 ## Limitations
 
-- Events trigger idempotent scans but carry no usage data; missed events and agents run outside Herdr require `./burnlog collect` to backfill.
-- Startup scans run on Herdr server restore, not on every attach, link, or enable. There is no daemon or periodic scheduler.
+- Usage is collected when you open the dialog, by the daily timer, or by `burnlog.py collect`. There is no daemon.
 - Costs are shown only when recorded by the source; BurnLog never estimates prices. A total cost is `?` if any of its records lacks a cost (e.g. Claude Code or Codex usage). Token totals add up whatever the sources recorded.
-- Only this machine's session files are read. Work done on another computer is not included; there is no sync or database merge. To include it, copy that machine's session folders (`~/.claude/projects`, `~/.pi/agent/sessions`, `~/.codex/sessions`) here and run `./burnlog collect --claude PATH --pi PATH --codex PATH`. Sessions whose checkout path does not exist here stay unattributed.
+- Only this machine's session files are read. Work done on another computer is not included; there is no sync or database merge. To include it, copy that machine's session folders (`~/.claude/projects`, `~/.pi/agent/sessions`, `~/.codex/sessions`) here and run `burnlog.py collect --claude PATH --pi PATH --codex PATH`. Sessions whose checkout path does not exist here stay unattributed.
 - History starts at the oldest session file still on disk when BurnLog first ran. Claude Code deletes transcripts after 30 days by default (`cleanupPeriodDays`), so older Claude usage cannot be recovered; from then on BurnLog keeps its own copy.
 - CACHE is usually most of TOTAL: agents resend the whole conversation on every call, and each resend counts as cache reads. INPUT counts only new, uncached tokens. Cache reads are billed at a fraction of the input price.
 - Claude Code records no total or cost; BurnLog sums its input, output and cache tokens (they do not overlap) and shows `?` for cost.
 - The `models` view hides Claude Code `<synthetic>` rows (placeholders for interrupts and API errors) and rows where the source recorded no token data.
 - JSON/CSV export and OpenCode collection are not implemented.
-- Popup panes are supported; Herdr 0.9.1 has no general plugin sidebar widget.
+- A session stays with the project it was first seen in, even if its folder later becomes part of another repository.
+- Spaces on other machines are not covered.
 
 ## Checks
 
 ```sh
 python3 -m unittest discover -s tests -v
-python3 tests/check_manifest.py       # Python 3.11+ (uses tomllib)
-python3 tests/check_herdr.py          # installed Herdr 0.9.1+
+herdr-app check mods/burnlog
 ```
-
-The Herdr check uses a fresh temporary home and uniquely named temporary server. It exercises link, collection, idempotent rescan, reports, pane opening, unlink/relink, uninstall, and state persistence without touching an active user server or deleting user data.
-
-## Marketplace status
-
-BurnLog is published on GitHub; marketplace discovery must be verified separately. Herdr 0.9.1 discovers, without review, public non-fork, non-archived GitHub repositories carrying the `herdr-plugin` topic when their default branch has a parseable `herdr-plugin.toml`. Discovery refreshes about every 30 minutes; no PR or submission form is prescribed.
 
 ## License
 

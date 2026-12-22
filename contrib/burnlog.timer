@@ -1,0 +1,9 @@
+[Unit]
+Description=Collect BurnLog usage daily, before agents delete old transcripts
+
+[Timer]
+OnCalendar=daily
+Persistent=true
+
+[Install]
+WantedBy=timers.target

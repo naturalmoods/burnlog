@@ -24,10 +24,8 @@ class RecordConflict(ValueError):
 
 
 def default_database_path() -> Path:
-    if state_dir := os.environ.get("HERDR_PLUGIN_STATE_DIR"):
-        return Path(state_dir).expanduser() / "burnlog.sqlite3"
     base = Path(os.environ.get("XDG_STATE_HOME") or Path.home() / ".local/state")
-    return base.expanduser() / "herdr-burnlog" / "burnlog.sqlite3"
+    return base.expanduser() / "burnlog" / "burnlog.sqlite3"
 
 
 def normalize_remote(remote: str, base: Path | None = None) -> str:
@@ -393,14 +391,11 @@ class Store:
         usage: list[dict],
         model_events: list[dict],
     ) -> int:
-        """Upsert one parsed session and return the number of changed usage rows."""
+        """Upsert one parsed session and return the number of changed usage rows.
+
+        A session keeps its first project: its folder may later join another repository.
+        """
         with self.db:
-            existing = self.db.execute(
-                "SELECT project_id FROM sessions WHERE agent=? AND session_id=?",
-                (agent, session_id),
-            ).fetchone()
-            if existing and existing[0] and project_id and existing[0] != project_id:
-                raise IdentityConflict("session cwd points to a different project")
             self.db.execute(
                 """INSERT INTO sessions VALUES (?, ?, ?, ?, ?, ?, ?)
                    ON CONFLICT(agent, session_id) DO UPDATE SET
@@ -775,33 +770,23 @@ def _totals(store: Store, project_id: str, period: str, group_models: bool = Fal
     return [dict(row) for row in store.db.execute(sql, (project_id, *params))]
 
 
-def _context_cwd() -> Path:
-    """Use direct caller cwd, or a cwd supplied by Herdr's verified invocation context."""
-    if os.environ.get("HERDR_PLUGIN_ID"):
-        try:
-            context = json.loads(os.environ.get("HERDR_PLUGIN_CONTEXT_JSON", "{}"))
-        except json.JSONDecodeError as error:
-            raise ValueError("invalid HERDR_PLUGIN_CONTEXT_JSON") from error
-        for key in ("focused_pane_cwd", "workspace_cwd"):
-            value = context.get(key)
-            if isinstance(value, str) and Path(value).is_absolute() and Path(value).exists():
-                return Path(value).resolve()
-        raise ValueError("Herdr invocation has no verified focused-pane or workspace cwd")
-    return Path.cwd().resolve()
-
-
-def _open_project_ids(store: Store) -> set[str] | None:
-    """Projects of panes open in Herdr, or None outside Herdr."""
-    herdr = os.environ.get("HERDR_BIN_PATH") or (os.environ.get("HERDR_ENV") and "herdr")
-    if not herdr:
+def _open_project_ids(store: Store, inside_herdr: bool) -> set[str] | None:
+    """Projects of local terminals open in Herdr, or None outside Herdr."""
+    if not inside_herdr:  # hc would start a core just to answer
         return None
     try:
-        out = subprocess.run([herdr, "pane", "list"], capture_output=True, text=True, timeout=5, check=True).stdout
-        panes = json.loads(out)["result"]["panes"]
+        out = subprocess.run(["hc", "ls", "--json"], capture_output=True, text=True, timeout=5, check=True).stdout
+        terminals = json.loads(out)["terminals"]
+        # "machine/t7" runs on another machine; its folder means nothing here.
+        cwds = {t.get("cwd") for t in terminals if "/" not in t["address"]}
     except (OSError, subprocess.SubprocessError, ValueError, KeyError, TypeError):
         return None
-    cwds = {pane.get("foreground_cwd") or pane.get("cwd") for pane in panes}
-    return {store.resolve_project(cwd) for cwd in cwds if isinstance(cwd, str) and Path(cwd).is_dir()}
+    projects = set()
+    for cwd in cwds:
+        project, _cwd = _source_project(store, cwd)
+        if project:
+            projects.add(project)
+    return projects
 
 
 def _human(value) -> str:
@@ -839,8 +824,8 @@ def _print_pretty(labels: list[str], label_styles: list[str], rows: list[tuple])
         print("  ".join(paint(st, fit(i, v, w)) for i, (v, w, st) in enumerate(zip(r, widths, styles))))
 
 
-def _visible_projects(store: Store, show_all: bool) -> tuple[list[dict], bool]:
-    open_ids = None if show_all else _open_project_ids(store)
+def _visible_projects(store: Store, show_all: bool, show_open: bool) -> tuple[list[dict], bool]:
+    open_ids = None if show_all else _open_project_ids(store, show_open or bool(os.environ.get("HC_TERMINAL_ID")))
     projects = [p for p in _projects(store) if open_ids is None or p["id"] in open_ids]
     if show_all:  # the full list is for git projects; plain folders only show while open in Herdr
         git_ids = {row[0] for row in store.db.execute(
@@ -849,16 +834,16 @@ def _visible_projects(store: Store, show_all: bool) -> tuple[list[dict], bool]:
     return projects, open_ids is not None
 
 
-def _footer(filtered: bool, empty: bool) -> None:
+def _footer(filtered: bool, empty: bool, show_open: bool) -> None:
     dim = (lambda t: f"\033[2m{t}\033[0m") if sys.stdout.isatty() and not os.environ.get("NO_COLOR") else str
     if empty:
         print(dim("No usage for open projects yet." if filtered else "No usage recorded yet."))
-    elif filtered:
+    elif filtered and not show_open:
         print(dim("\nOpen Herdr projects only; use --all-projects for every project."))
 
 
-def _print_projects(store: Store, period: str, show_all: bool = False) -> None:
-    projects, filtered = _visible_projects(store, show_all)
+def _print_projects(store: Store, period: str, show_all: bool, show_open: bool) -> None:
+    projects, filtered = _visible_projects(store, show_all, show_open)
     rows = []
     for project in projects:
         totals = _totals(store, project["id"], period)
@@ -866,7 +851,7 @@ def _print_projects(store: Store, period: str, show_all: bool = False) -> None:
         rows.append((usage.get("total_tokens", 0), [project["name"]], usage))
     rows.sort(key=lambda item: -(item[0] or 0))
     _print_pretty(["PROJECT"], ["1;36"], rows)
-    _footer(filtered, not rows)
+    _footer(filtered, not rows, show_open)
 
 
 _TOKEN_KEYS = ("input_tokens", "output_tokens", "cache_read_tokens", "cache_write_tokens", "total_tokens")
@@ -877,14 +862,14 @@ def _real_usage(row: dict) -> bool:
     return row["model"] != "<synthetic>" and any(row[key] for key in _TOKEN_KEYS)
 
 
-def _print_models(store: Store, period: str, show_all: bool = False) -> None:
-    projects, filtered = _visible_projects(store, show_all)
+def _print_models(store: Store, period: str, show_all: bool, show_open: bool) -> None:
+    projects, filtered = _visible_projects(store, show_all, show_open)
     rows = [(row["total_tokens"], [project["name"], row["agent"], row["model"] or "?"], row)
             for project in projects for row in _totals(store, project["id"], period, True)
             if _real_usage(row)]
     rows.sort(key=lambda item: (item[1][0], -(item[0] or 0)))
     _print_pretty(["PROJECT", "AGENT", "MODEL"], ["1;36", "34", "37"], rows)
-    _footer(filtered, not rows)
+    _footer(filtered, not rows, show_open)
 
 
 def _print_project(store: Store, project: dict, period: str) -> None:
@@ -913,15 +898,15 @@ def _parser() -> argparse.ArgumentParser:
     for name in ("projects", "current", "models"):
         _add_period(commands.add_parser(name))
     for name in ("projects", "models"):
-        commands.choices[name].add_argument("--all-projects", action="store_true")
+        scope = commands.choices[name].add_mutually_exclusive_group()
+        scope.add_argument("--all-projects", action="store_true")
+        scope.add_argument("--open-projects", action="store_true", help="only projects open in Herdr (default inside Herdr)")
     project = commands.add_parser("project")
     project.add_argument("name")
     _add_period(project)
     collect = commands.add_parser("collect")
     for source in ("codex", "claude", "pi"):
         collect.add_argument(f"--{source}", action="append", metavar="PATH")
-    commands.add_parser("event")
-    commands.add_parser("startup")
     return parser
 
 
@@ -933,24 +918,13 @@ def main(argv: list[str] | None = None) -> int:
                 supplied = {name: getattr(args, name) for name in ("codex", "claude", "pi")
                             if getattr(args, name) is not None}
                 print(json.dumps(collect_all(store, supplied or None), sort_keys=True))
-            elif args.command in ("event", "startup"):
-                if args.command == "event":
-                    try:
-                        event = json.loads(os.environ.get("HERDR_PLUGIN_EVENT_JSON", "{}"))
-                    except json.JSONDecodeError:
-                        event = {}
-                    data = event.get("data") if isinstance(event, dict) else None
-                    status = (data if isinstance(data, dict) else {}).get("agent_status")
-                    if status not in ("idle", "done", "blocked"):
-                        return 0
-                print(json.dumps(collect_all(store), sort_keys=True))
             elif args.command == "projects":
-                _print_projects(store, args.period, args.all_projects)
+                _print_projects(store, args.period, args.all_projects, args.open_projects)
             elif args.command == "models":
-                _print_models(store, args.period, args.all_projects)
+                _print_models(store, args.period, args.all_projects, args.open_projects)
             else:
                 project = (_select_project(store, args.name) if args.command == "project"
-                           else {"id": store.resolve_project(_context_cwd())})
+                           else {"id": store.resolve_project(Path.cwd())})
                 project.setdefault("name", _project_name(store, project["id"]))
                 _print_project(store, project, args.period)
     except (IdentityConflict, ValueError) as error:
@@ -960,12 +934,4 @@ def main(argv: list[str] | None = None) -> int:
 
 
 if __name__ == "__main__":
-    try:
-        raise SystemExit(main())
-    finally:
-        # Herdr closes popup terminals as soon as their command exits.
-        if os.environ.get("HERDR_PLUGIN_ENTRYPOINT_ID") and sys.stdin.isatty():
-            try:
-                input("\nPress Enter to close.")
-            except (EOFError, KeyboardInterrupt):
-                pass
+    raise SystemExit(main())

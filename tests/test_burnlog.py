@@ -1,10 +1,15 @@
 import json
 import os
 import subprocess
+import sys
 import tempfile
 import unittest
 from datetime import datetime, timezone
 from pathlib import Path
+from unittest import mock
+
+SCRIPT = Path(__file__).resolve().parents[1] / "mods/burnlog/burnlog.py"
+sys.path.insert(0, str(SCRIPT.parent))
 
 from burnlog import (
     IdentityConflict,
@@ -13,7 +18,6 @@ from burnlog import (
     collect_claude,
     collect_codex,
     collect_pi,
-    _context_cwd,
     _period_bounds,
     _select_project,
     default_database_path,
@@ -251,11 +255,11 @@ class BurnLogTests(unittest.TestCase):
             self.assertEqual(1, result["unattributed"])
             self.assertIsNone(store.sessions()[0]["project_id"])
 
-    def test_cli_persists_and_reports_projects_models_and_plugin_current(self):
+    def test_cli_persists_and_reports_projects_models_and_current(self):
         self.repo = self.root / "repo"
         init_repo(self.repo)
-        script = Path(__file__).parents[1] / "burnlog.py"
-        env = os.environ | {"HERDR_PLUGIN_STATE_DIR": str(self.root / "plugin-state")}
+        script = SCRIPT
+        env = os.environ | {"XDG_STATE_HOME": str(self.root / "state")}
         collect = subprocess.run(
             ["python3", str(script), "collect", "--codex", str(self.fixture("codex.jsonl")),
              "--claude", str(self.fixture("claude.jsonl")), "--pi", str(self.fixture("pi.jsonl"))],
@@ -271,16 +275,12 @@ class BurnLogTests(unittest.TestCase):
             ["python3", str(script), "models", "--all-time", "--all-projects"], env=env,
             text=True, capture_output=True, check=True,
         ).stdout
-        plugin_env = env | {
-            "HERDR_PLUGIN_ID": "herdr-burnlog",
-            "HERDR_PLUGIN_CONTEXT_JSON": json.dumps({"focused_pane_cwd": str(self.repo)}),
-        }
         current = subprocess.run(
-            ["python3", str(script), "current", "--all-time"], cwd=script.parent, env=plugin_env,
+            ["python3", str(script), "current", "--all-time"], cwd=self.repo, env=env,
             text=True, capture_output=True, check=True,
         ).stdout
         self.assertIn("repo", projects)
-        with Store(self.root / "plugin-state" / "burnlog.sqlite3") as store:
+        with Store(self.root / "state" / "burnlog" / "burnlog.sqlite3") as store:
             project_id = store.sessions()[0]["project_id"]
         self.assertNotIn(project_id, projects)
         selected = subprocess.check_output(
@@ -315,51 +315,55 @@ class BurnLogTests(unittest.TestCase):
             _period_bounds("monthly", now),
         )
 
-    def test_event_ignores_working_agent(self):
-        script = Path(__file__).parents[1] / "burnlog.py"
-        env = os.environ | {
-            "HERDR_PLUGIN_STATE_DIR": str(self.root / "event-state"),
-            "HERDR_PLUGIN_EVENT_JSON": json.dumps({"data": {"agent_status": "working"}}),
-        }
-        result = subprocess.run(["python3", str(script), "event"], env=env,
-                                text=True, capture_output=True, check=True)
-        self.assertEqual("", result.stdout)
-        # Herdr nests the status under "data"; a settled agent triggers collection.
-        env |= {"HOME": str(self.root), "HERDR_PLUGIN_EVENT_JSON": json.dumps({"data": {"agent_status": "idle"}})}
-        result = subprocess.run(["python3", str(script), "event"], env=env,
-                                text=True, capture_output=True, check=True)
-        self.assertIn("claude", json.loads(result.stdout))
+    def test_open_projects_follow_local_herdr_terminals(self):
+        opened, closed, remote = (self.root / name for name in ("opened", "closed", "remote"))
+        for repo in (opened, closed, remote):
+            init_repo(repo)
+        state = self.root / "state"
+        with Store(state / "burnlog" / "burnlog.sqlite3") as store:
+            for repo in (opened, closed, remote):
+                store.resolve_project(repo)
+        fake = self.root / "bin" / "hc"
+        fake.parent.mkdir()
+        listing = json.dumps({"terminals": [
+            {"address": "t1", "cwd": str(opened)},
+            {"address": "box/t2", "cwd": str(remote)},
+            {"address": "t3", "cwd": str(self.root / "deleted")},
+        ]})
+        fake.write_text(f"#!/bin/sh\n[ \"$1\" = ls ] && echo '{listing}'\n")
+        fake.chmod(0o755)
+        env = {k: v for k, v in os.environ.items() if k != "HC_TERMINAL_ID"}
+        env |= {"XDG_STATE_HOME": str(state), "PATH": f"{fake.parent}:{env['PATH']}"}
 
-    def test_plugin_current_requires_verified_context_cwd(self):
-        old = {name: os.environ.get(name) for name in ("HERDR_PLUGIN_ID", "HERDR_PLUGIN_CONTEXT_JSON")}
-        try:
-            os.environ["HERDR_PLUGIN_ID"] = "herdr-burnlog"
-            os.environ["HERDR_PLUGIN_CONTEXT_JSON"] = "{}"
-            with self.assertRaisesRegex(ValueError, "no verified"):
-                _context_cwd()
-            os.environ["HERDR_PLUGIN_CONTEXT_JSON"] = json.dumps({"workspace_cwd": str(self.root)})
-            self.assertEqual(self.root.resolve(), _context_cwd())
-        finally:
-            for name, value in old.items():
-                if value is None:
-                    os.environ.pop(name, None)
-                else:
-                    os.environ[name] = value
+        def report(*args, **extra):
+            return subprocess.run(["python3", str(SCRIPT), "projects", *args], env=env | extra,
+                                  text=True, capture_output=True, check=True).stdout
+        for output in (report("--open-projects"), report(HC_TERMINAL_ID="t1")):
+            self.assertIn("opened", output)
+            self.assertNotIn("closed", output)
+            self.assertNotIn("remote", output)
+        self.assertIn("closed", report())  # outside Herdr: everything
+        self.assertIn("closed", report("--all-projects", HC_TERMINAL_ID="t1"))
+        fake.write_text("#!/bin/sh\nexit 1\n")
+        self.assertIn("closed", report("--open-projects"))
 
-    def test_state_path_prefers_herdr_then_xdg(self):
-        old = {name: os.environ.get(name) for name in ("HERDR_PLUGIN_STATE_DIR", "XDG_STATE_HOME")}
-        try:
-            os.environ["HERDR_PLUGIN_STATE_DIR"] = str(self.root / "herdr")
-            self.assertEqual(self.root / "herdr" / "burnlog.sqlite3", default_database_path())
-            del os.environ["HERDR_PLUGIN_STATE_DIR"]
-            os.environ["XDG_STATE_HOME"] = str(self.root / "xdg")
-            self.assertEqual(self.root / "xdg" / "herdr-burnlog" / "burnlog.sqlite3", default_database_path())
-        finally:
-            for name, value in old.items():
-                if value is None:
-                    os.environ.pop(name, None)
-                else:
-                    os.environ[name] = value
+    def test_session_keeps_its_project_when_its_folder_joins_another_repository(self):
+        folder = self.root / "parent" / "skills"
+        folder.mkdir(parents=True)
+        path = self.root / "pi.jsonl"
+        path.write_text((Path(__file__).parent / "fixtures" / "pi.jsonl").read_text().replace(
+            "/workspace/example", str(folder)), encoding="utf-8")
+        with Store(self.database) as store:
+            collect_pi(store, path)
+            before = store.sessions()[0]["project_id"]
+            git(self.root / "parent", "init", "-q")
+            self.assertEqual(1, collect_pi(store, path)["sessions"])
+            self.assertEqual(before, store.sessions()[0]["project_id"])
+
+    def test_state_path_ignores_other_herdr_plugins(self):
+        env = {"HERDR_PLUGIN_STATE_DIR": str(self.root / "other"), "XDG_STATE_HOME": str(self.root / "xdg")}
+        with mock.patch.dict(os.environ, env):
+            self.assertEqual(self.root / "xdg" / "burnlog" / "burnlog.sqlite3", default_database_path())
 
 
 if __name__ == "__main__":

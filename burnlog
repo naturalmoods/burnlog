@@ -1,2 +1,2 @@
 #!/bin/sh
-exec python3 "$(dirname "$0")/burnlog.py" "$@"
+exec python3 "$(dirname "$0")/mods/burnlog/burnlog.py" "$@"
