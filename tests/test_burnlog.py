@@ -292,6 +292,13 @@ class BurnLogTests(unittest.TestCase):
         self.assertIn("codex-model-a", current)
         self.assertIn("?", current)  # unavailable mixed-source total/cost stays visible
         self.assertIn("120", current)  # Codex total does not add its overlapping cached input
+        self.assertRegex(current, r"^Period: all time, 2\d{3}-\d\d-\d\d( to 2\d{3}-\d\d-\d\d)? \(UTC\)\n")
+        month = subprocess.check_output(
+            ["python3", str(script), "current", "--monthly"], cwd=self.repo, env=env, text=True)
+        self.assertRegex(month, r"^Period: this month, \d{4}-\d\d-01 to \d{4}-\d\d-(28|29|30|31) \(UTC\)\n")
+        today = subprocess.check_output(
+            ["python3", str(script), "models", "--daily", "--all-projects"], env=env, text=True)
+        self.assertRegex(today, r"^Period: today, \d{4}-\d\d-\d\d \(UTC\)\n")
 
     def test_project_selector_rejects_ambiguous_names(self):
         first = self.root / "one" / "same"

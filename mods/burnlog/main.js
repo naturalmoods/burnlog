@@ -12,9 +12,12 @@ const VIEWS = [
   ["Models", ["models", "--open-projects"]],
 ];
 
+const PERIODS = [["All time", "--all-time"], ["This month", "--monthly"], ["Today", "--daily"]];
+
 export default class BurnLog extends View {
   init(_props, cx) {
     this.view = 0;
+    this.period = 0;
     this.lines = [];
     this.error = null;
     this.status = "Collecting…";
@@ -22,7 +25,7 @@ export default class BurnLog extends View {
     // Taken once: the dialog reports on the pane it was opened from.
     const at = focused();
     this.cwd = at?.cwd ?? null;
-    this.remote = Boolean(spaces().find((s) => s.id === at?.space)?.machine);
+    this.machine = spaces().find((s) => s.id === at?.space)?.machine ?? null;
     if (checking()) return;
     this.handle.focus();
     this.load(cx);
@@ -35,25 +38,28 @@ export default class BurnLog extends View {
     });
   }
 
+  // Usage lives where the agents ran, so the script runs there, from its own copy of the mod.
   async burnlog(args, options) {
-    const r = await exec("python3", [`${appHome()}/mods/burnlog/burnlog.py`, ...args], options);
+    const r = this.machine
+      ? await exec("sh", ["-c", 'exec python3 "$HOME/.config/herdr-app/mods/burnlog/burnlog.py" "$@"', "sh", ...args], { ...options, on: this.machine })
+      : await exec("python3", [`${appHome()}/mods/burnlog/burnlog.py`, ...args], options);
     if (r.code !== 0) throw new Error(r.stderr.trim() || `burnlog.py exited with ${r.code}`);
     return r.stdout;
   }
 
   async report() {
-    const view = this.view, current = view === 0;
+    const { view, period } = this, current = view === 0;
     let lines = [], error = null;
-    if (current && (this.remote || !this.cwd)) {
-      error = this.remote ? "This space is on another machine; BurnLog reads only this one." : "No terminal is focused.";
+    if (current && !this.cwd) {
+      error = "No terminal is focused.";
     } else {
       try {
-        lines = (await this.burnlog(VIEWS[view][1], current ? { cwd: this.cwd } : {})).trimEnd().split("\n");
+        lines = (await this.burnlog([...VIEWS[view][1], PERIODS[period][1]], current ? { cwd: this.cwd } : {})).trimEnd().split("\n");
       } catch (e) {
         error = e.message;
       }
     }
-    if (view !== this.view) return; // another tab was picked meanwhile
+    if (view !== this.view || period !== this.period) return; // another tab was picked meanwhile
     this.lines = lines;
     this.error = error;
   }
@@ -65,12 +71,24 @@ export default class BurnLog extends View {
     });
   }
 
-  show(view, cx) {
+  show(view, period, cx) {
     this.view = (view + VIEWS.length) % VIEWS.length;
+    this.period = period % PERIODS.length;
     this.lines = [];
     this.error = null;
     this.load(cx);
     cx.notify();
+  }
+
+  tabs(id, names, picked, pick) {
+    const t = theme();
+    return names.map(([name], i) =>
+      div().id(`${id}-${i}`).px(10).py(4).rounded(6).cursor_pointer()
+        .bg(i === picked ? t.selected : t.popover)
+        .text_color(i === picked ? t.foreground : t.muted)
+        .hover((s) => s.text_color(t.foreground))
+        .on_click((_e, cx) => pick(i, cx))
+        .child(name));
   }
 
   render() {
@@ -80,8 +98,9 @@ export default class BurnLog extends View {
       .track_focus(this.handle)
       .on_key_down((e, cx) => {
         if (e.key === "escape") return closeOverlay(props().overlay);
-        if (e.key === "left") return this.show(this.view - 1, cx);
-        if (e.key === "right") return this.show(this.view + 1, cx);
+        if (e.key === "left") return this.show(this.view - 1, this.period, cx);
+        if (e.key === "right") return this.show(this.view + 1, this.period, cx);
+        if (e.key === "p") return this.show(this.view, this.period + 1, cx);
       })
       .size_full()
       .min_h(0)
@@ -90,17 +109,13 @@ export default class BurnLog extends View {
       .bg(t.popover)
       .text_size(12)
       .child(
-        h_flex().gap(4).items_center().children(
-          VIEWS.map(([name], i) =>
-            div().id(`view-${i}`).px(10).py(4).rounded(6).cursor_pointer()
-              .bg(i === this.view ? t.selected : t.popover)
-              .text_color(i === this.view ? t.foreground : t.muted)
-              .hover((s) => s.text_color(t.foreground))
-              .on_click((_e, cx) => this.show(i, cx))
-              .child(name)))
+        h_flex().gap(4).items_center()
+          .children(this.tabs("view", VIEWS, this.view, (i, cx) => this.show(i, this.period, cx)))
           .child(div().flex_1())
-          .child(div().text_color(t.dim).child(this.status)),
+          .child(div().text_color(t.dim).child(this.machine ? `${this.machine} · ${this.status}` : this.status)),
       )
+      .child(h_flex().gap(4).items_center()
+        .children(this.tabs("period", PERIODS, this.period, (i, cx) => this.show(this.view, i, cx))))
       .when(Boolean(this.error), (el) => el.child(div().text_color(t.blocked).child(this.error)))
       .child(
         v_flex().id("report").flex_1().min_h(0).overflow_y_scrollbar()

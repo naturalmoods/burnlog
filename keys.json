@@ -1,5 +1,5 @@
 {
   "global": {
-    "ctrl-alt-b": "mod.open:burnlog"
+    "ctrl-shift-m": "mod.open:burnlog"
   }
 }

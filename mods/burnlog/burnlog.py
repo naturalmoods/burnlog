@@ -10,7 +10,7 @@ import sqlite3
 import subprocess
 import sys
 import uuid
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from urllib.parse import unquote, urlsplit
 
@@ -837,13 +837,30 @@ def _visible_projects(store: Store, show_all: bool, show_open: bool) -> tuple[li
 def _footer(filtered: bool, empty: bool, show_open: bool) -> None:
     dim = (lambda t: f"\033[2m{t}\033[0m") if sys.stdout.isatty() and not os.environ.get("NO_COLOR") else str
     if empty:
-        print(dim("No usage for open projects yet." if filtered else "No usage recorded yet."))
+        print(dim("No usage for open projects in this period." if filtered else "No usage in this period."))
     elif filtered and not show_open:
         print(dim("\nOpen Herdr projects only; use --all-projects for every project."))
 
 
+def _print_period(store: Store, period: str, projects: list[dict]) -> None:
+    start, end = _period_bounds(period)
+    if start is None:  # all time: say what the stored history really covers
+        ids = [project["id"] for project in projects]
+        first, last = store.db.execute(
+            f"""SELECT date(MIN(datetime(u.timestamp))), date(MAX(datetime(u.timestamp)))
+                FROM usage_records u JOIN sessions s ON s.agent=u.agent AND s.session_id=u.session_id
+                WHERE s.project_id IN ({','.join('?' * len(ids))})""", ids).fetchone()
+        label = "all time"
+    else:
+        first, last = start[:10], (datetime.fromisoformat(end) - timedelta(days=1)).date().isoformat()
+        label = "this month" if period == "monthly" else "today"
+    dates = first if first == last else f"{first} to {last}"
+    print(f"Period: {label}, {dates} (UTC)\n" if first else f"Period: {label}\n")
+
+
 def _print_projects(store: Store, period: str, show_all: bool, show_open: bool) -> None:
     projects, filtered = _visible_projects(store, show_all, show_open)
+    _print_period(store, period, projects)
     rows = []
     for project in projects:
         totals = _totals(store, project["id"], period)
@@ -864,6 +881,7 @@ def _real_usage(row: dict) -> bool:
 
 def _print_models(store: Store, period: str, show_all: bool, show_open: bool) -> None:
     projects, filtered = _visible_projects(store, show_all, show_open)
+    _print_period(store, period, projects)
     rows = [(row["total_tokens"], [project["name"], row["agent"], row["model"] or "?"], row)
             for project in projects for row in _totals(store, project["id"], period, True)
             if _real_usage(row)]
@@ -875,6 +893,7 @@ def _print_models(store: Store, period: str, show_all: bool, show_open: bool) ->
 def _print_project(store: Store, project: dict, period: str) -> None:
     totals = _totals(store, project["id"], period)
     usage = totals[0] if totals else {}
+    _print_period(store, period, [project])
     _print_pretty(["PROJECT"], ["1;36"], [(0, [project["name"]], usage)])
     models = [(row["total_tokens"], [row["agent"], row["model"] or "?"], row)
               for row in _totals(store, project["id"], period, True) if _real_usage(row)]

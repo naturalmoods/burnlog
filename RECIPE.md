@@ -6,13 +6,14 @@ A dialog with your local AI token and cost history: how much each project used, 
 
 ## What you see
 
-A centered dialog, 860 px wide and 70% of the window high, on `popover` with 18 px padding. On top, a row of four tabs in 12 px text (Current project, Open projects, All projects, Models), the picked one on `selected`; at the right end, in `dim`, "Collecting…", then "Up to date" or "Not updated". Below, a monospace table in 20 px rows: headings in `accent`, values in `foreground`. Errors are one line in `blocked` above the table.
+A centered dialog, 860 px wide and 70% of the window high, on `popover` with 18 px padding. On top, a row of four tabs in 12 px text (Current project, Open projects, All projects, Models), the picked one on `selected`; at the right end, in `dim`, "Collecting…", then "Up to date" or "Not updated", after the machine's name when the space is on another one. Under it, a second row in the same style picks the period (All time, This month, Today). Below, a monospace table in 20 px rows: headings in `accent`, values in `foreground`. Errors are one line in `blocked` above the table.
 
 ## How it behaves
 
 - Opening shows the stored numbers at once, collects new usage in the background, then shows them again.
 - "Current project" is the project of the terminal that was focused when the dialog opened.
-- Left and Right, or a click, switch tabs. Esc closes; the key that opened it closes it too.
+- All tabs report on the machine of the space that was focused when the dialog opened.
+- Left and Right, or a click, switch tabs; P, or a click, switches the period. The first line of the report gives the exact dates, in UTC. Esc closes; the key that opened it closes it too.
 - Agent statuses don't change it. Nothing moves.
 
 ## Built from
@@ -27,11 +28,12 @@ A centered dialog, 860 px wide and 70% of the window high, on `popover` with 18 
 - Read `focused()` in `init`, not later.
 - A first collection over months of transcripts can take longer than `exec`'s 30 seconds, so it has a 10 minute timeout.
 - `hc ls` starts a core when none runs, so the script calls it only from the dialog or inside a Herdr terminal.
-- Spaces on other machines show a message instead of a report. Windows is untested.
+- For a space on another machine the script runs there, from `~/.config/herdr-app/mods/burnlog/burnlog.py`; install the mod there too. Collecting from agents that run on Windows itself is untested.
+- Don't bind Ctrl+Alt+letter: on Windows that is AltGr, and it types a character on many keyboards.
 
 ## Done when
 
 - `herdr-app check mods/burnlog` passes.
-- Ctrl+Alt+B opens the dialog, and it ends on "Up to date".
+- Ctrl+Shift+M opens the dialog, and it ends on "Up to date".
 - Right goes through all four tabs, and "Open projects" lists only projects with a terminal in Herdr.
 - Collecting twice changes nothing the second time.

@@ -10,9 +10,9 @@ This is the successor of [herdr-burnlog](https://github.com/naturalmoods/herdr-b
 
 - Python 3.10 or newer (standard library only) and Git
 - The Herdr app with herdr-core 0.1.18 or newer; older cores report the folder a terminal started in, so "Open projects" can be off
-- Linux or macOS
+- The agents run on Linux or macOS. The app itself may run elsewhere, Windows included, with those machines added to it over SSH
 
-Tested on Linux with Herdr 0.1.21 and herdr-core 0.1.23. Verified source formats are Codex CLI 0.153.4–0.157.1, Claude Code 2.1.220–2.1.282, and Pi session format 3.
+Tested on Linux with Herdr 0.1.21 and herdr-core 0.1.23, and from the Windows app 0.1.21 with agents on a Linux machine. Verified source formats are Codex CLI 0.153.4–0.157.1, Claude Code 2.1.220–2.1.282, and Pi session format 3.
 
 ## Install
 
@@ -24,8 +24,12 @@ cp -r burnlog/mods/burnlog ~/.config/herdr-app/mods/
 Then add the key from [keys.json](keys.json) to the `global` section of `~/.config/herdr-app/keys.json`:
 
 ```json
-"ctrl-alt-b": "mod.open:burnlog"
+"ctrl-shift-m": "mod.open:burnlog"
 ```
+
+### Agents on another machine
+
+The dialog reports on the machine of the space it was opened from. For a space on another machine it runs the script there, so copy the mod to `~/.config/herdr-app/mods/burnlog` on that machine too. The app doesn't have to be installed there. Each machine keeps its own history.
 
 ### Daily collection
 
@@ -49,7 +53,7 @@ sqlite3 ~/.local/state/herdr/plugins/herdr-burnlog/burnlog.sqlite3 ".backup $HOM
 
 ## Use
 
-`Ctrl+Alt+B` opens the dialog on the focused terminal's project. Left and Right switch between the current project, open projects, all projects and models; Esc closes it.
+`Ctrl+Shift+M` opens the dialog on the focused terminal's project. Left and Right switch between the current project, open projects, all projects and models; `P` or a click switches between all time, this month and today; Esc closes it.
 
 The same reports work from a shell:
 
@@ -61,7 +65,7 @@ The same reports work from a shell:
 ./burnlog project my-repository
 ```
 
-`--daily` and `--monthly` are the current UTC day and month; the default is `--all-time`. In a Herdr terminal, `projects` and `models` list only projects open in Herdr; `--all-projects` lists every Git project (plain folders show only while open).
+`--daily` and `--monthly` are the current UTC day and month; the default is `--all-time`. Every report starts with the dates it covers. In a Herdr terminal, `projects` and `models` list only projects open in Herdr; `--all-projects` lists every Git project (plain folders show only while open).
 
 History is stored in `$XDG_STATE_HOME/burnlog/burnlog.sqlite3` (normally `~/.local/state/burnlog/burnlog.sqlite3`).
 
