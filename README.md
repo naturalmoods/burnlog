@@ -1,6 +1,6 @@
 # BurnLog
 
-See how many tokens your coding agents use, by project and model, in the [Herdr app](https://github.com/herdrdev/herdr-app). Works with Claude Code, Codex and Pi. Everything stays on your machine.
+See how many tokens your coding agents use, by project and model, in the [Herdr app](https://github.com/herdrdev/herdr-app). Works with Claude Code, Codex, Pi and Antigravity. Everything stays on your machine.
 
 ![BurnLog](preview.png)
 
@@ -25,7 +25,7 @@ If your agents run on another machine, copy the mod to the same folder there too
 
 - `Ctrl+Shift+M` opens BurnLog and collects new usage.
 - `Left` and `Right` switch views, `P` switches between all time, this month and today, `Esc` closes. Clicking works too.
-- A `?` cost means the agent didn't record prices. Of the three, only Pi does.
+- Costs are what the usage would cost at API prices, not what your subscription charges. `≈` marks BurnLog's own estimate, `?` or `+` usage without a price ([more](docs/details.md#costs)).
 
 Claude Code deletes its transcripts after 30 days by default, so open BurnLog regularly or set up [daily collection](docs/details.md#daily-collection).
 

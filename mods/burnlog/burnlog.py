@@ -120,6 +120,7 @@ class Store:
         os.chmod(self.path, 0o600)
         self.db.row_factory = sqlite3.Row
         self.db.execute("PRAGMA foreign_keys = ON")
+        self.source_projects: dict[str, tuple[str | None, str | None]] = {}
         self.db.executescript(
             """
             CREATE TABLE IF NOT EXISTS projects (
@@ -179,6 +180,11 @@ class Store:
                 cost_provenance TEXT NOT NULL CHECK(cost_provenance IN ('recorded','estimated','unavailable')),
                 PRIMARY KEY (agent, session_id, evidence_id),
                 FOREIGN KEY (agent, session_id) REFERENCES sessions(agent, session_id) ON DELETE CASCADE
+            );
+            CREATE INDEX IF NOT EXISTS usage_evidence ON usage_records(agent, evidence_id);
+            CREATE TABLE IF NOT EXISTS read_files (
+                path TEXT PRIMARY KEY,
+                stamp TEXT NOT NULL
             );
             CREATE TABLE IF NOT EXISTS model_events (
                 agent TEXT NOT NULL,
@@ -490,9 +496,38 @@ def _read_jsonl(path: Path) -> tuple[list[dict], int]:
     return records, incomplete
 
 
+# Raise it when a collector starts reading something new, so every file is read once more.
+_READER = 1
+
+
+def _unread(store: Store, path: Path) -> str | None:
+    """The file's stamp, or None when this version already read it as it is now."""
+    try:
+        stat = path.stat()
+    except OSError:
+        return "missing"
+    stamp = f"{_READER}:{stat.st_size}:{stat.st_mtime_ns}"
+    known = store.db.execute("SELECT 1 FROM read_files WHERE path=? AND stamp=?", (str(path), stamp)).fetchone()
+    return None if known else stamp
+
+
+def _mark_read(store: Store, path: Path, stamp: str, project: str | None) -> None:
+    if project is None:  # its folder may turn up later
+        return
+    with store.db:
+        store.db.execute("INSERT OR REPLACE INTO read_files VALUES (?, ?)", (str(path), stamp))
+
+
 def _source_project(store: Store, cwd) -> tuple[str | None, str | None]:
+    """Resolve a session's folder, asking Git once per folder and run."""
     if not isinstance(cwd, str):
         return None, None
+    if cwd not in store.source_projects:
+        store.source_projects[cwd] = _resolve_source(store, cwd)
+    return store.source_projects[cwd]
+
+
+def _resolve_source(store: Store, cwd: str) -> tuple[str | None, str | None]:
     path = Path(cwd).expanduser()
     if not path.is_absolute() or not path.exists():
         return None, None
@@ -500,6 +535,74 @@ def _source_project(store: Store, cwd) -> tuple[str | None, str | None]:
         return store.resolve_project(path), str(path.resolve())
     except IdentityConflict:
         return None, str(path.resolve())
+
+
+# Another session of the same agent that started earlier and holds the same call. A forked or
+# resumed session starts with a copy of its parent's messages; the call was paid for once.
+_COPIED = """EXISTS (SELECT 1 FROM usage_records o JOIN sessions os ON os.agent=o.agent AND os.session_id=o.session_id
+    WHERE o.agent=:agent AND o.evidence_id=:evidence AND o.timestamp=:timestamp AND o.session_id<>:session
+      AND (COALESCE(os.started_at, ''), os.session_id) < (:started, :session))"""
+
+
+def _without_copies(store: Store, agent: str, session_id: str, started_at: str | None, usage: list[dict]) -> list[dict]:
+    return [item for item in usage if not store.db.execute(f"SELECT {_COPIED}", {
+        "agent": agent, "session": session_id, "started": started_at or "",
+        "evidence": item["evidence_id"], "timestamp": item["timestamp"]}).fetchone()[0]]
+
+
+def _delete_copies(store: Store, agent: str) -> None:
+    """Remove copies stored before their original was, or by a version that didn't look for them."""
+    condition = (_COPIED.replace(":evidence", "usage_records.evidence_id")
+                 .replace(":timestamp", "usage_records.timestamp").replace(":session", "usage_records.session_id")
+                 .replace(":started", """(SELECT COALESCE(s.started_at, '') FROM sessions s
+                     WHERE s.agent=usage_records.agent AND s.session_id=usage_records.session_id)"""))
+    with store.db:
+        store.db.execute(f"DELETE FROM usage_records WHERE agent=:agent AND {condition}", {"agent": agent})
+
+
+# USD per million tokens: input, output, cache read. A cache write is 1.25 x input for 5 minutes and
+# 2 x input for an hour. From https://platform.claude.com/docs/en/about-claude/pricing, 2026-12-22.
+CLAUDE_PRICES = {
+    "claude-fable-5-2": (8, 40, 0.20), "claude-fable-5-1": (10, 50, 0.25), "claude-fable-5": (10, 50, 1),
+    "claude-opus-5-6": (4, 20, 0.20), "claude-opus-5-5": (4, 20, 0.20), "claude-opus-5": (5, 25, 0.50),
+    "claude-opus-4-8": (5, 25, 0.50), "claude-opus-4-7": (5, 25, 0.50), "claude-opus-4-6": (5, 25, 0.50),
+    "claude-opus-4-5": (5, 25, 0.50), "claude-opus-4-1": (15, 75, 1.50),
+    "claude-sonnet-5-6": (2, 10, 0.10), "claude-sonnet-5-5": (2, 10, 0.10), "claude-sonnet-5": (2, 10, 0.20),
+    "claude-sonnet-4-6": (3, 15, 0.30), "claude-sonnet-4-5": (3, 15, 0.30),
+    "claude-haiku-5-5": (0.10, 0.50, 0.01), "claude-haiku-4-5": (1, 5, 0.10),
+}
+
+
+def _claude_cost(model, input_tokens, output_tokens, cache_read, cache_write, raw=None) -> float | None:
+    """API list price of one call. raw is the message's usage, when the transcript still exists."""
+    prices = CLAUDE_PRICES.get(re.sub(r"(-\d{8})?(\[1m\])?$", "", model or ""))
+    if not prices or None in (input_tokens, output_tokens, cache_read, cache_write):
+        return None
+    raw = raw or {}
+    base, output, read = prices
+    # shortcut: without the transcript every cache write counts as a 5-minute one, so old usage is
+    # priced a little low; store the split if exact old costs ever matter.
+    hour = min(cache_write, (raw.get("cache_creation") or {}).get("ephemeral_1h_input_tokens") or 0)
+    cost = (input_tokens * base + output_tokens * output + cache_read * read
+            + (cache_write - hour) * base * 1.25 + hour * base * 2) / 1e6
+    if "haiku-5-5" in model and input_tokens + cache_read + cache_write > 100_000:
+        cost *= 5
+    if raw.get("speed") == "fast":
+        cost *= 2
+    if raw.get("inference_geo") == "us":
+        cost *= 1.1
+    return cost + ((raw.get("server_tool_use") or {}).get("web_search_requests") or 0) * 0.01
+
+
+def _price_stored_claude(store: Store) -> None:
+    """Price usage stored before BurnLog knew prices, whose transcript may be gone."""
+    rows = store.db.execute(
+        """SELECT rowid, model, input_tokens, output_tokens, cache_read_tokens, cache_write_tokens
+           FROM usage_records WHERE agent='claude' AND cost_total IS NULL""").fetchall()
+    costs = [(cost, row[0]) for row in rows if (cost := _claude_cost(*row[1:])) is not None]
+    with store.db:
+        store.db.executemany(
+            "UPDATE usage_records SET cost_total=?, cost_provenance='estimated' WHERE rowid=?", costs)
 
 
 def _usage(evidence_id: str, provider=None, model=None, timestamp=None, **values) -> dict:
@@ -530,8 +633,10 @@ def collect_codex(store: Store, paths=None) -> dict:
     """Collect locally verified Codex 0.153.4--0.157.1 JSONL records."""
     result = {"files": 0, "sessions": 0, "usage_changed": 0, "incomplete": 0, "unattributed": 0}
     for path in _jsonl_files(paths, Path.home() / ".codex/sessions"):
-        rows, incomplete = _read_jsonl(path)
         result["files"] += 1
+        if not (stamp := _unread(store, path)):
+            continue
+        rows, incomplete = _read_jsonl(path)
         result["incomplete"] += incomplete
         meta = next((r.get("payload") or {} for r in rows if r.get("type") == "session_meta"), None)
         if not meta or not (session_id := meta.get("session_id") or meta.get("id")):
@@ -573,6 +678,7 @@ def collect_codex(store: Store, paths=None) -> dict:
             max((r.get("timestamp") or "" for r in rows), default=None), usage, events,
         )
         result["sessions"] += 1
+        _mark_read(store, path, stamp, project)
     return result
 
 
@@ -584,8 +690,10 @@ def collect_claude(store: Store, paths=None) -> dict:
     """Collect locally verified Claude Code 2.1.220--2.1.282 JSONL records."""
     result = {"files": 0, "sessions": 0, "usage_changed": 0, "incomplete": 0, "unattributed": 0}
     for path in _jsonl_files(paths, Path.home() / ".claude/projects"):
-        rows, incomplete = _read_jsonl(path)
         result["files"] += 1
+        if not (stamp := _unread(store, path)):
+            continue
+        rows, incomplete = _read_jsonl(path)
         result["incomplete"] += incomplete
         assistants = [r for r in rows if r.get("type") == "assistant"]
         session_id = next((r.get("sessionId") for r in assistants if r.get("sessionId")), None)
@@ -603,6 +711,8 @@ def collect_claude(store: Store, paths=None) -> dict:
             message = row.get("message") or {}
             raw = message.get("usage") or {}
             model = message.get("model")
+            cost = _claude_cost(model, raw.get("input_tokens"), raw.get("output_tokens"),
+                                raw.get("cache_read_input_tokens"), raw.get("cache_creation_input_tokens"), raw)
             usage.append(_usage(
                 f"message:{evidence}", model=model, timestamp=row.get("timestamp"),
                 input_tokens=raw.get("input_tokens"), output_tokens=raw.get("output_tokens"),
@@ -611,7 +721,7 @@ def collect_claude(store: Store, paths=None) -> dict:
                 # Anthropic input_tokens excludes cache tokens, so the four parts add up.
                 total_tokens=_sum_known(raw.get("input_tokens"), raw.get("output_tokens"),
                                         raw.get("cache_read_input_tokens"), raw.get("cache_creation_input_tokens")),
-            ))
+            ) | ({} if cost is None else {"cost_total": cost, "cost_provenance": "estimated"}))
             if model and model != previous_model:
                 events.append({"evidence_id": f"message:{evidence}", "model": model,
                                "timestamp": row.get("timestamp")})
@@ -619,12 +729,17 @@ def collect_claude(store: Store, paths=None) -> dict:
         first = assistants[0]
         project, cwd = _source_project(store, first.get("cwd"))
         result["unattributed"] += project is None
+        started = min((r.get("timestamp") or "" for r in assistants), default=None)
         result["usage_changed"] += store.save_session(
-            "claude", str(session_id), project, cwd, first.get("version"),
-            min((r.get("timestamp") or "" for r in assistants), default=None),
-            max((r.get("timestamp") or "" for r in assistants), default=None), usage, events,
+            "claude", str(session_id), project, cwd, first.get("version"), started,
+            max((r.get("timestamp") or "" for r in assistants), default=None),
+            _without_copies(store, "claude", str(session_id), started, usage), events,
         )
         result["sessions"] += 1
+        _mark_read(store, path, stamp, project)
+    if result["sessions"]:
+        _delete_copies(store, "claude")
+    _price_stored_claude(store)
     return result
 
 
@@ -632,8 +747,10 @@ def collect_pi(store: Store, paths=None) -> dict:
     """Collect locally verified Pi session format version 3 JSONL records."""
     result = {"files": 0, "sessions": 0, "usage_changed": 0, "incomplete": 0, "unattributed": 0}
     for path in _jsonl_files(paths, Path.home() / ".pi/agent/sessions"):
-        rows, incomplete = _read_jsonl(path)
         result["files"] += 1
+        if not (stamp := _unread(store, path)):
+            continue
+        rows, incomplete = _read_jsonl(path)
         result["incomplete"] += incomplete
         header = next((r for r in rows if r.get("type") == "session"), None)
         if not header or not (session_id := header.get("id")):
@@ -672,32 +789,84 @@ def collect_pi(store: Store, paths=None) -> dict:
         result["usage_changed"] += store.save_session(
             "pi", str(session_id), project, cwd, str(header.get("version")) if header.get("version") is not None else None,
             header.get("timestamp"), max((r.get("timestamp") or "" for r in rows), default=None),
-            usage, events,
+            _without_copies(store, "pi", str(session_id), header.get("timestamp"), usage), events,
         )
         result["sessions"] += 1
+        _mark_read(store, path, stamp, project)
+    if result["sessions"]:
+        _delete_copies(store, "pi")
+    return result
+
+
+def _antigravity_folder(root: Path, conversation: str) -> str | None:
+    try:
+        db = sqlite3.connect(f"{(root / 'conversation_summaries.db').as_uri()}?mode=ro", uri=True, timeout=1)
+        try:
+            row = db.execute("SELECT workspace_uris FROM conversation_summaries WHERE conversation_id=?",
+                             (conversation,)).fetchone()
+        finally:
+            db.close()
+        uri = urlsplit(json.loads(row[0])[0])
+    except (sqlite3.Error, ValueError, TypeError, IndexError, AttributeError):
+        return None  # the project is filled in by a later collection
+    return unquote(uri.path) if uri.scheme == "file" else None
+
+
+def collect_antigravity(store: Store, paths=None) -> dict:
+    """Collect Antigravity CLI transcripts; one conversation is one session."""
+    result = {"files": 0, "sessions": 0, "usage_changed": 0, "incomplete": 0, "unattributed": 0}
+    files = (sorted((Path.home() / ".gemini/antigravity-cli/brain").glob("*/.system_generated/logs/transcript.jsonl"))
+             if paths is None else _jsonl_files(paths, Path()))
+    for path in files:
+        result["files"] += 1
+        if not (stamp := _unread(store, path)):
+            continue
+        rows, incomplete = _read_jsonl(path)
+        result["incomplete"] += incomplete
+        steps = [r for r in rows if r.get("type") == "PLANNER_RESPONSE" and r.get("step_index") is not None]
+        if not steps or len(path.parents) < 5:
+            continue
+        conversation, usage, events, previous_model = path.parents[2].name, [], [], None
+        for row in steps:
+            tokens = row.get("input_tokens"), row.get("output_tokens"), row.get("cache_read_tokens")
+            evidence, model = f"step:{row['step_index']}", row.get("model")
+            # input_tokens excludes the cached part, so the three add up.
+            usage.append(_usage(evidence, "google", model, row.get("created_at"), input_tokens=tokens[0],
+                                output_tokens=tokens[1], cache_read_tokens=tokens[2], total_tokens=_sum_known(*tokens)))
+            if model and model != previous_model:
+                events.append({"evidence_id": evidence, "model": model, "timestamp": row.get("created_at")})
+                previous_model = model
+        project, cwd = _source_project(store, _antigravity_folder(path.parents[4], conversation))
+        result["unattributed"] += project is None
+        times = [r.get("created_at") or "" for r in steps]
+        result["usage_changed"] += store.save_session(
+            "antigravity", conversation, project, cwd, None, min(times), max(times), usage, events)
+        result["sessions"] += 1
+        _mark_read(store, path, stamp, project)
     return result
 
 
 def collect_all(store: Store, sources: dict[str, list[str] | None] | None = None) -> dict:
     """Run verified collectors. A sources mapping limits collection to named sources."""
-    collectors = {"codex": collect_codex, "claude": collect_claude, "pi": collect_pi}
+    collectors = {"codex": collect_codex, "claude": collect_claude, "pi": collect_pi,
+                  "antigravity": collect_antigravity}
     selected = collectors if sources is None else {name: collectors[name] for name in sources}
     return {name: collector(store, None if sources is None else sources[name])
             for name, collector in selected.items()}
 
 
 def _period_bounds(period: str, now: datetime | None = None) -> tuple[str | None, str | None]:
-    """Return UTC calendar boundaries; all-time has no bounds."""
+    """Return the local calendar day or month with its UTC offsets; all-time has no bounds."""
     if period == "all-time":
         return None, None
-    now = (now or datetime.now(timezone.utc)).astimezone(timezone.utc)
-    start = now.replace(hour=0, minute=0, second=0, microsecond=0)
+    # Without a time zone until the end: the offset can differ between the two boundaries.
+    start = (now or datetime.now(timezone.utc)).astimezone().replace(tzinfo=None, hour=0, minute=0, second=0, microsecond=0)
     if period == "monthly":
         start = start.replace(day=1)
-        end = start.replace(year=start.year + 1, month=1) if start.month == 12 else start.replace(month=start.month + 1)
+        end = (start + timedelta(days=32)).replace(day=1)
     else:
-        end = datetime.fromordinal(start.toordinal() + 1).replace(tzinfo=timezone.utc)
-    return start.isoformat(), end.isoformat()
+        end = start + timedelta(days=1)
+    return start.astimezone().isoformat(), end.astimezone().isoformat()
 
 
 def _project_name(store: Store, project_id: str) -> str:
@@ -749,6 +918,12 @@ def _where_period(period: str, alias: str = "u") -> tuple[str, list[str]]:
     return f" AND datetime({alias}.timestamp) >= datetime(?) AND datetime({alias}.timestamp) < datetime(?)", [start, end]
 
 
+# unpriced counts calls that used tokens but have no price.
+_COST_COLUMNS = """SUM(u.cost_total) AS cost_total, MAX(u.cost_provenance='estimated') AS estimated,
+    COUNT(CASE WHEN u.cost_total IS NULL AND (u.total_tokens IS NULL OR u.total_tokens > 0)
+               AND COALESCE(u.model, '') <> '<synthetic>' THEN 1 END) AS unpriced"""
+
+
 def _totals(store: Store, project_id: str, period: str, group_models: bool = False) -> list[dict]:
     where, params = _where_period(period)
     groups = "u.agent, COALESCE(u.provider, ''), COALESCE(u.model, '(unknown)')" if group_models else "''"
@@ -756,12 +931,12 @@ def _totals(store: Store, project_id: str, period: str, group_models: bool = Fal
                      "COALESCE(u.model, '(unknown)') AS model, " if group_models else "")
     numeric = ("input_tokens", "output_tokens", "cache_read_tokens", "cache_write_tokens", "total_tokens")
     aggregates = ", ".join(
-        # Tokens: sum what the sources recorded (NULL only if none did); cost stays all-or-nothing.
+        # Sum what the sources recorded (NULL only if none did).
         f"SUM(u.{column}) AS {column}"
         for column in numeric
     )
     sql = f"""SELECT {select_groups}COUNT(*) AS records, {aggregates},
-                     CASE WHEN COUNT(*)=COUNT(u.cost_total) THEN SUM(u.cost_total) END AS cost_total
+                     {_COST_COLUMNS}
               FROM usage_records u
               JOIN sessions s ON s.agent=u.agent AND s.session_id=u.session_id
               WHERE s.project_id=?{where}
@@ -798,15 +973,21 @@ def _human(value) -> str:
     return str(value)
 
 
+def _cost_cell(row: dict) -> str:
+    """"≈" marks list prices BurnLog applied, "+" that some usage has no price."""
+    if row["cost_total"] is None:
+        return "?"
+    return f"{'≈' if row['estimated'] else ''}${row['cost_total']:.2f}{'+' if row['unpriced'] else ''}"
+
+
 def _usage_cells(row: dict) -> list:
     """TOTAL, INPUT, OUTPUT, CACHE, COST cells for one totals row (empty dict = no usage)."""
     if not row:
         return ["0", "0", "0", "0", "$0.00"]
     reads, writes = row.get("cache_read_tokens"), row.get("cache_write_tokens")
     cache = None if reads is None and writes is None else (reads or 0) + (writes or 0)
-    cost = row.get("cost_total")
     return [_human(row.get("total_tokens")), _human(row.get("input_tokens")), _human(row.get("output_tokens")),
-            _human(cache), "?" if cost is None else f"${cost:.2f}"]
+            _human(cache), _cost_cell(row)]
 
 
 def _print_pretty(labels: list[str], label_styles: list[str], rows: list[tuple]) -> None:
@@ -842,20 +1023,47 @@ def _footer(filtered: bool, empty: bool, show_open: bool) -> None:
         print(dim("\nOpen Herdr projects only; use --all-projects for every project."))
 
 
-def _print_period(store: Store, period: str, projects: list[dict]) -> None:
+def _print_period(store: Store, period: str, projects: list[dict] | None = None) -> None:
     start, end = _period_bounds(period)
     if start is None:  # all time: say what the stored history really covers
-        ids = [project["id"] for project in projects]
+        ids = [project["id"] for project in projects or []]
+        where = "" if projects is None else f"WHERE s.project_id IN ({','.join('?' * len(ids))})"
         first, last = store.db.execute(
-            f"""SELECT date(MIN(datetime(u.timestamp))), date(MAX(datetime(u.timestamp)))
+            f"""SELECT date(MIN(datetime(u.timestamp)), 'localtime'), date(MAX(datetime(u.timestamp)), 'localtime')
                 FROM usage_records u JOIN sessions s ON s.agent=u.agent AND s.session_id=u.session_id
-                WHERE s.project_id IN ({','.join('?' * len(ids))})""", ids).fetchone()
+                {where}""", ids).fetchone()
         label = "all time"
     else:
         first, last = start[:10], (datetime.fromisoformat(end) - timedelta(days=1)).date().isoformat()
         label = "this month" if period == "monthly" else "today"
     dates = first if first == last else f"{first} to {last}"
-    print(f"Period: {label}, {dates} (UTC)\n" if first else f"Period: {label}\n")
+    print(f"Period: {label}, {dates}\n" if first else f"Period: {label}\n")
+
+
+_HISTORY_STEPS = {"all-time": ("MONTH", "%Y-%m"), "monthly": ("DAY", "%Y-%m-%d"), "daily": ("HOUR", "%H:00")}
+
+
+def _print_history(store: Store, period: str, project_id: str | None = None) -> None:
+    """Usage over time in local months, days or hours, with a bar for the tokens."""
+    where, params = _where_period(period)
+    if project_id:
+        where, params = where + " AND s.project_id=?", [*params, project_id]
+    header, step = _HISTORY_STEPS[period]
+    rows = [dict(row) for row in store.db.execute(
+        f"""SELECT strftime('{step}', datetime(u.timestamp), 'localtime') AS step,
+                   SUM(u.total_tokens) AS total_tokens, {_COST_COLUMNS}
+            FROM usage_records u JOIN sessions s ON s.agent=u.agent AND s.session_id=u.session_id
+            WHERE step IS NOT NULL{where} GROUP BY step HAVING SUM(u.total_tokens) > 0 ORDER BY step""", params)]
+    if not rows:
+        print("No usage in this period.")
+        return
+    most = max(row["total_tokens"] for row in rows)
+    cells = [(row["step"], _human(row["total_tokens"]), _cost_cell(row)) for row in rows]
+    widths = [max(len(value) for value in column) for column in zip((header, "TOTAL", "COST"), *cells)]
+    print(f"{header:<{widths[0]}}  {'TOTAL':>{widths[1]}}  {'COST':>{widths[2]}}")
+    for row, (name, total, cost) in zip(rows, cells):
+        bar = "█" * max(1, round(40 * row["total_tokens"] / most))
+        print(f"{name:<{widths[0]}}  {total:>{widths[1]}}  {cost:>{widths[2]}}  {bar}")
 
 
 def _print_projects(store: Store, period: str, show_all: bool, show_open: bool) -> None:
@@ -901,6 +1109,11 @@ def _print_project(store: Store, project: dict, period: str) -> None:
         models.sort(key=lambda item: -(item[0] or 0))
         print()
         _print_pretty(["AGENT", "MODEL"], ["34", "37"], models)
+        print()
+        _print_history(store, period, project["id"])
+
+
+SOURCES = ("codex", "claude", "pi", "antigravity")
 
 
 def _add_period(parser: argparse.ArgumentParser) -> None:
@@ -914,7 +1127,7 @@ def _add_period(parser: argparse.ArgumentParser) -> None:
 def _parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description="Persistent local AI usage by project")
     commands = parser.add_subparsers(dest="command", required=True)
-    for name in ("projects", "current", "models"):
+    for name in ("projects", "current", "models", "history"):
         _add_period(commands.add_parser(name))
     for name in ("projects", "models"):
         scope = commands.choices[name].add_mutually_exclusive_group()
@@ -924,7 +1137,7 @@ def _parser() -> argparse.ArgumentParser:
     project.add_argument("name")
     _add_period(project)
     collect = commands.add_parser("collect")
-    for source in ("codex", "claude", "pi"):
+    for source in SOURCES:
         collect.add_argument(f"--{source}", action="append", metavar="PATH")
     return parser
 
@@ -934,13 +1147,16 @@ def main(argv: list[str] | None = None) -> int:
     try:
         with Store() as store:
             if args.command == "collect":
-                supplied = {name: getattr(args, name) for name in ("codex", "claude", "pi")
+                supplied = {name: getattr(args, name) for name in SOURCES
                             if getattr(args, name) is not None}
                 print(json.dumps(collect_all(store, supplied or None), sort_keys=True))
             elif args.command == "projects":
                 _print_projects(store, args.period, args.all_projects, args.open_projects)
             elif args.command == "models":
                 _print_models(store, args.period, args.all_projects, args.open_projects)
+            elif args.command == "history":
+                _print_period(store, args.period)
+                _print_history(store, args.period)
             else:
                 project = (_select_project(store, args.name) if args.command == "project"
                            else {"id": store.resolve_project(Path.cwd())})

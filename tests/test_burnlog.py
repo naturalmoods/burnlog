@@ -1,8 +1,10 @@
 import json
 import os
+import sqlite3
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from datetime import datetime, timezone
 from pathlib import Path
@@ -15,9 +17,11 @@ from burnlog import (
     IdentityConflict,
     RecordConflict,
     Store,
+    collect_antigravity,
     collect_claude,
     collect_codex,
     collect_pi,
+    _claude_cost,
     _period_bounds,
     _select_project,
     default_database_path,
@@ -292,13 +296,14 @@ class BurnLogTests(unittest.TestCase):
         self.assertIn("codex-model-a", current)
         self.assertIn("?", current)  # unavailable mixed-source total/cost stays visible
         self.assertIn("120", current)  # Codex total does not add its overlapping cached input
-        self.assertRegex(current, r"^Period: all time, 2\d{3}-\d\d-\d\d( to 2\d{3}-\d\d-\d\d)? \(UTC\)\n")
+        self.assertRegex(current, r"^Period: all time, 2\d{3}-\d\d-\d\d( to 2\d{3}-\d\d-\d\d)?\n")
         month = subprocess.check_output(
             ["python3", str(script), "current", "--monthly"], cwd=self.repo, env=env, text=True)
-        self.assertRegex(month, r"^Period: this month, \d{4}-\d\d-01 to \d{4}-\d\d-(28|29|30|31) \(UTC\)\n")
+        self.assertRegex(month, r"^Period: this month, \d{4}-\d\d-01 to \d{4}-\d\d-(28|29|30|31)\n")
         today = subprocess.check_output(
             ["python3", str(script), "models", "--daily", "--all-projects"], env=env, text=True)
-        self.assertRegex(today, r"^Period: today, \d{4}-\d\d-\d\d \(UTC\)\n")
+        self.assertRegex(today, r"^Period: today, \d{4}-\d\d-\d\d\n")
+        self.assertRegex(current, r"MONTH +TOTAL +COST\n2\d{3}-\d\d .*█")
 
     def test_project_selector_rejects_ambiguous_names(self):
         first = self.root / "one" / "same"
@@ -311,16 +316,96 @@ class BurnLogTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "ambiguous"):
                 _select_project(store, "same")
 
-    def test_period_boundaries_are_utc_calendar_boundaries(self):
-        now = datetime(2026, 12, 31, 23, 30, tzinfo=timezone.utc)
-        self.assertEqual(
-            ("2026-12-31T00:00:00+00:00", "2027-01-01T00:00:00+00:00"),
-            _period_bounds("daily", now),
-        )
-        self.assertEqual(
-            ("2026-12-01T00:00:00+00:00", "2027-01-01T00:00:00+00:00"),
-            _period_bounds("monthly", now),
-        )
+    def test_period_boundaries_are_local_calendar_boundaries(self):
+        self.addCleanup(time.tzset)  # runs last, when the environment is back
+        environment = mock.patch.dict(os.environ, {"TZ": "Europe/Budapest"})
+        environment.start()
+        self.addCleanup(environment.stop)
+        time.tzset()
+        now = datetime(2026, 12, 31, 23, 30, tzinfo=timezone.utc)  # already 2027 in Budapest
+        self.assertEqual(("2027-01-01T00:00:00+01:00", "2027-01-02T00:00:00+01:00"), _period_bounds("daily", now))
+        self.assertEqual(("2027-01-01T00:00:00+01:00", "2027-02-01T00:00:00+01:00"), _period_bounds("monthly", now))
+        # Summer time starts on March 28, 2027: that month and that day have two offsets.
+        march = datetime(2027, 3, 28, 12, tzinfo=timezone.utc)
+        self.assertEqual(("2027-03-28T00:00:00+01:00", "2027-03-29T00:00:00+02:00"), _period_bounds("daily", march))
+        self.assertEqual(("2027-03-01T00:00:00+01:00", "2027-04-01T00:00:00+02:00"), _period_bounds("monthly", march))
+
+    def test_forked_session_counts_copied_calls_once(self):
+        self.repo = self.root / "repo"
+        init_repo(self.repo)
+        parent = self.fixture("pi.jsonl")
+        fork = self.root / "a-fork.jsonl"  # read before its parent
+        lines = parent.read_text().splitlines()
+        header = json.loads(lines[0]) | {"id": "fork", "timestamp": "2026-01-04T00:00:00Z"}
+        own = json.loads(lines[-1]) | {"id": "own", "timestamp": "2026-01-04T00:00:01Z"}
+        fork.write_text("\n".join([json.dumps(header), *lines[1:], json.dumps(own)]) + "\n")
+        with Store(self.database) as store:
+            for _ in range(2):
+                collect_pi(store, [fork, parent])
+                self.assertEqual(4, len(store.usage("pi", "pi-session-example")))
+                self.assertEqual(["message:own"], [row["evidence_id"] for row in store.usage("pi", "fork")])
+            # An older version stored the copies too; reading the unchanged calls again removes them.
+            with store.db:
+                store.db.execute("""INSERT INTO usage_records (agent, session_id, evidence_id, timestamp, cost_provenance)
+                    SELECT agent, 'fork', evidence_id, timestamp, cost_provenance FROM usage_records
+                    WHERE session_id='pi-session-example'""")
+                store.db.execute("DELETE FROM read_files")
+            self.assertEqual(0, collect_pi(store, [fork, parent])["usage_changed"])
+            self.assertEqual(1, len(store.usage("pi", "fork")))
+
+    def test_unchanged_files_are_not_read_again(self):
+        self.repo = self.root / "repo"
+        init_repo(self.repo)
+        path = self.fixture("pi.jsonl")
+        with Store(self.database) as store:
+            collect_pi(store, path)
+            with mock.patch("burnlog._read_jsonl", side_effect=AssertionError("read again")):
+                self.assertEqual(1, collect_pi(store, path)["files"])
+            with path.open("a", encoding="utf-8") as target:
+                target.write(json.dumps({"type": "message", "id": "later", "timestamp": "2026-01-03T01:00:00Z",
+                                         "message": {"role": "assistant", "usage": {"totalTokens": 1}}}) + "\n")
+            self.assertEqual(1, collect_pi(store, path)["usage_changed"])
+
+    def test_claude_cost_matches_what_claude_code_recorded(self):
+        # From a cost-state record of Claude Code: 1.9492144 USD.
+        self.assertAlmostEqual(1.9492144, _claude_cost(
+            "claude-opus-5-5", 760, 14952, 2776232, 136486,
+            {"cache_creation": {"ephemeral_1h_input_tokens": 136486}}))
+        self.assertAlmostEqual(0.0125, _claude_cost("claude-haiku-4-5-20251001", 0, 0, 0, 10000))
+        self.assertAlmostEqual(0.055, _claude_cost("claude-haiku-5-5", 110000, 0, 0, 0))  # long prompt
+        self.assertIsNone(_claude_cost("claude-model-a", 1, 1, 1, 1))
+
+    def test_stored_claude_usage_is_priced_without_its_transcript(self):
+        with Store(self.database) as store:
+            store.save_session("claude", "old", None, None, None, None, None, [{
+                "evidence_id": "message:old", "model": "claude-opus-5", "input_tokens": 0, "output_tokens": 1000000,
+                "cache_read_tokens": 0, "cache_write_tokens": 0, "total_tokens": 1000000,
+                "cost_provenance": "unavailable"}], [])
+            collect_claude(store, [])
+            row = store.usage("claude", "old")[0]
+            self.assertEqual((25.0, "estimated"), (row["cost_total"], row["cost_provenance"]))
+
+    def test_antigravity_conversations_are_collected(self):
+        self.repo = self.root / "my repo"
+        init_repo(self.repo)
+        root = self.root / "antigravity-cli"
+        log = root / "brain/conversation-1/.system_generated/logs/transcript.jsonl"
+        log.parent.mkdir(parents=True)
+        step = {"step_index": 1, "type": "PLANNER_RESPONSE", "created_at": "2026-01-05T00:00:00Z",
+                "model": "gemini-model", "input_tokens": 10, "cache_read_tokens": 50, "output_tokens": 3}
+        log.write_text("\n".join(map(json.dumps, [{"step_index": 0, "type": "USER_INPUT"}, step])) + "\n")
+        with Store(self.database) as store:
+            self.assertEqual(1, collect_antigravity(store, log)["unattributed"])
+            db = sqlite3.connect(root / "conversation_summaries.db")
+            db.execute("CREATE TABLE conversation_summaries (conversation_id TEXT, workspace_uris TEXT)")
+            db.execute("INSERT INTO conversation_summaries VALUES (?, ?)",
+                       ("conversation-1", json.dumps([self.repo.as_uri()])))
+            db.commit()
+            db.close()
+            result = collect_antigravity(store, log)
+            self.assertEqual((0, 0), (result["unattributed"], result["usage_changed"]))
+            self.assertIsNotNone(store.sessions()[0]["project_id"])
+            self.assertEqual(63, store.usage("antigravity", "conversation-1")[0]["total_tokens"])
 
     def test_open_projects_follow_local_herdr_terminals(self):
         opened, closed, remote = (self.root / name for name in ("opened", "closed", "remote"))
@@ -364,6 +449,7 @@ class BurnLogTests(unittest.TestCase):
             collect_pi(store, path)
             before = store.sessions()[0]["project_id"]
             git(self.root / "parent", "init", "-q")
+            os.utime(path, (1, 1))  # a changed file is read again
             self.assertEqual(1, collect_pi(store, path)["sessions"])
             self.assertEqual(before, store.sessions()[0]["project_id"])
 

@@ -10,6 +10,7 @@ const VIEWS = [
   ["Open projects", ["projects", "--open-projects"]],
   ["All projects", ["projects", "--all-projects"]],
   ["Models", ["models", "--open-projects"]],
+  ["History", ["history"]],
 ];
 
 const PERIODS = [["All time", "--all-time"], ["This month", "--monthly"], ["Today", "--daily"]];
@@ -120,10 +121,13 @@ export default class BurnLog extends View {
       .child(
         v_flex().id("report").flex_1().min_h(0).overflow_y_scrollbar()
           .font_family(settings().font_family ?? "JetBrains Mono")
-          .children(this.lines.map((line) =>
-            div().h(20).flex_none().whitespace_nowrap()
-              .text_color(/^(PROJECT|AGENT) /.test(line) ? t.accent : t.foreground)
-              .child(line || " "))),
+          .children(this.lines.map((line) => {
+            const [text, bar] = line.split(/(?=█)/, 1).concat(line.match(/█+$/) ?? []);
+            return h_flex().h(20).flex_none().whitespace_nowrap()
+              .text_color(/^(PROJECT|AGENT|MONTH|DAY|HOUR) /.test(line) ? t.accent : t.foreground)
+              .child(text || " ")
+              .when(Boolean(bar), (el) => el.child(div().w(bar.length * 8).h(12).rounded(2).bg(t.accent)));
+          })),
       );
   }
 }
