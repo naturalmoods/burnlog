@@ -1,8 +1,21 @@
 # BurnLog
 
-See what your coding agents cost, how long they worked and why it cost that much, project by project, in the [Herdr app](https://github.com/herdrdev/herdr-app). Works with Claude Code, Codex, Pi and Antigravity. Everything stays on your machine.
+**What did this project cost, how many hours went into it, and why so much?** BurnLog answers that for Claude Code, Codex, Pi and Antigravity, in a dialog in the [Herdr app](https://github.com/herdrdev/herdr-app).
 
-![BurnLog](preview.png)
+![Why a project cost what it did](preview.png)
+
+## What makes it different
+
+Most usage mods for Herdr show how much of your plan is left. BurnLog shows where the work went:
+
+- **Why it cost that much.** How much went on rereading the chat, storing it and answering, and how much long chats, subagents and expired caches added.
+- **Hours, not just tokens.** How long agents worked on each project, and how long with every subagent added up.
+- **Projects, not folders.** Worktrees and new clones of a repository count as the same project.
+- **A history that stays.** Claude Code deletes its transcripts after 30 days by default. BurnLog keeps the numbers, never your prompts.
+- **A table for your invoice.** `C` copies cost and hours by month and project, ready to paste into a spreadsheet.
+- **Nothing leaves your machine.** No login, no network, no packages to install.
+
+![Projects by cost and hours](docs/projects.png)
 
 ## Install
 
@@ -24,11 +37,10 @@ If your agents run on another machine, copy the mod to the same folder there too
 ## Use
 
 - `Ctrl+Shift+M` opens BurnLog and collects new usage.
-- `Left` and `Right` switch views, `P` switches the period, `Esc` closes. Clicking works too.
-- Click a project to see what its cost went to and which sessions cost the most.
-- `C` copies a table by month and project, ready to paste into a spreadsheet.
-- Costs are what the usage would cost at API prices, not what your subscription charges. `≈` marks BurnLog's own estimate, `?` or `+` usage without a price ([more](docs/details.md#costs)).
+- Pick this project, the open ones or all of them, and a period. Below the total, switch between projects or sessions, models, and why it cost that much.
+- Click a project to open it. Everything works from the keyboard too; the keys are at the bottom of the dialog.
+- Costs are what the usage would cost at API prices, not what your subscription charges. `≈` marks BurnLog's own estimate. Codex and Antigravity record no prices, so they show `?`, or `+` in a total ([more](docs/details.md#costs)).
 
-Claude Code deletes its transcripts after 30 days by default, so open BurnLog regularly or set up [daily collection](docs/details.md#daily-collection).
+To keep the history complete, open BurnLog regularly or set up [daily collection](docs/details.md#daily-collection).
 
 More in [the details](docs/details.md): command line, other machines, privacy, and moving from herdr-burnlog.

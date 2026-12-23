@@ -460,8 +460,29 @@ class BurnLogTests(unittest.TestCase):
         self.assertEqual(("0.0", "0.0"), (rows[0]["hours"], rows[0]["agent_hours"]))
         self.assertIn(";12,00;0;0,0;0,0", self.report("export", "--decimal-comma"))
         self.assertIn("\t12.00\t0", self.report("export", "--tabs"))
-        listed = self.report("projects", "--all-projects", "--ids").splitlines()[-1]
-        self.assertIn("my,repo", self.report("project", listed.split("\t")[1]))
+
+    def test_dialog_report_adds_up_and_fills_empty_months(self):
+        self.repo = self.root / "repo"
+        init_repo(self.repo)
+        with Store(self.root / "xdg/burnlog/burnlog.sqlite3") as store:
+            collect_claude(store, self.claude_session("main", [(0, 0, 1000000)]))
+            store.save_session("codex", "lost", None, None, None, None, None, [{
+                "evidence_id": "x", "timestamp": "2026-12-02T00:00:00Z", "model": "m", "total_tokens": 7,
+                "cost_provenance": "unavailable"}], [])
+        everything = json.loads(self.report("report", "--all"))
+        total = everything["total"]
+        self.assertEqual(("≈$8.00", True, "7"), (total["cost"], total["partial"], total["unpriced_tokens"]))
+        self.assertEqual("1 Oct to 2 Dec 2026", everything["dates"])
+        self.assertEqual([("Oct", 1, "1.0M"), ("Nov", 0, ""), ("Dec", 0, "7")],
+                         [(c["label"], c["size"], c["tokens"]) for c in everything["columns"]])
+        self.assertEqual([("repo", 1), ("No project", 0)], [(p["name"], p["share"]) for p in everything["projects"]])
+        self.assertIsNone(everything["projects"][1]["id"])
+        self.assertEqual(["claude-opus-5-6", "m"], [m["name"] for m in everything["models"]])
+        project = json.loads(self.report("report", "--project", everything["projects"][0]["id"]))
+        self.assertEqual("repo", project["name"])
+        self.assertEqual([("1 Oct, 00:00", "≈$8.00")], [(s["name"], s["cost"]) for s in project["sessions"]])
+        self.assertEqual(project, json.loads(self.report("report", "--current")))
+        self.assertIsNone(json.loads(self.report("report", "--all", "--daily"))["total"])
 
     def test_database_of_the_first_release_is_upgraded(self):
         self.repo = self.root / "repo"

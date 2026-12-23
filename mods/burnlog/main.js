@@ -1,21 +1,16 @@
-// Token and cost history as a dialog. burnlog.py does the work; this shows its
-// tables: first what is already stored, then again after collecting new usage.
+// Token and cost history as a dialog. burnlog.py does the work; this draws its
+// report: first what is already stored, then again after collecting new usage.
 
 import { View, div } from "gpui-kit";
-import { v_flex, h_flex } from "gpui-base";
+import { v_flex, h_flex, ScrollHandle } from "gpui-base";
 import { platform } from "os";
 import { appHome, checking, closeOverlay, exec, focused, props, settings, spaces, theme } from "herdr";
 
-const VIEWS = [
-  ["Current project", ["current"]],
-  ["Open projects", ["projects", "--open-projects", "--ids"]],
-  ["All projects", ["projects", "--all-projects", "--ids"]],
-  ["Models", ["models", "--open-projects"]],
-  ["History", ["history"]],
-  ["Why", ["why"]],
-];
-
-const PERIODS = [["All time", "--all-time"], ["This month", "--monthly"], ["Last month", "--last-month"], ["Today", "--daily"]];
+const SCOPES = [["This project", "--current"], ["Open projects", "--open"], ["All projects", "--all"]];
+const PERIODS = [["Today", "--daily"], ["This month", "--monthly"], ["Last month", "--last-month"], ["All time", "--all-time"]];
+const ALL_TIME = 3;
+const CHART = 96; // height of the tallest column
+const PLUS = 9; // room for a "+" after a cost
 
 // Whether spreadsheets on this computer expect 12,34 rather than 12.34.
 async function decimalComma() {
@@ -27,26 +22,32 @@ async function decimalComma() {
 
 export default class BurnLog extends View {
   init(_props, cx) {
-    this.view = 0;
-    this.period = 0;
+    this.period = ALL_TIME;
     this.project = null; // a project opened from a list
+    this.section = 0;
     this.row = -1; // the list row picked with the arrows
-    this.lines = [];
+    this.reports = {}; // what was already shown, by arguments
+    this.report = null;
     this.error = null;
-    this.status = "Collecting…";
+    this.status = "Collecting new usage…";
+    this.copied = false;
+    this.size = null;
+    this.scroll = ScrollHandle.new();
     this.handle = cx.focus_handle();
     // Taken once: the dialog reports on the pane it was opened from.
     const at = focused();
     this.cwd = at?.cwd ?? null;
     this.machine = spaces().find((s) => s.id === at?.space)?.machine ?? null;
+    this.scope = this.cwd ? 0 : 2;
     if (checking()) return;
     this.handle.focus();
     this.load(cx);
     cx.spawn(async (cx) => {
       const failed = await this.burnlog(["collect"], { timeout: 600000 }).then(() => null, (e) => e);
       this.status = failed ? "Not updated" : "Up to date";
-      await this.report();
-      if (failed) this.error = `Collecting failed: ${failed.message}`;
+      this.reports = {};
+      await this.fetch();
+      if (failed) this.error = `New usage could not be collected: ${failed.message}`;
       cx.notify();
     });
   }
@@ -56,53 +57,67 @@ export default class BurnLog extends View {
     const r = this.machine
       ? await exec("sh", ["-c", 'exec python3 "$HOME/.config/herdr-app/mods/burnlog/burnlog.py" "$@"', "sh", ...args], { ...options, on: this.machine })
       : await exec("python3", [`${appHome()}/mods/burnlog/burnlog.py`, ...args], options);
+    if (r.stderr.includes("invalid choice")) throw new Error(`BurnLog on ${this.machine ?? "this computer"} is an older version. Copy the mod there again.`);
     if (r.code !== 0) throw new Error(r.stderr.trim() || `burnlog.py exited with ${r.code}`);
     return r.stdout;
   }
 
-  async report() {
-    const { view, period, project } = this, current = view === 0;
-    let lines = [], error = null;
-    if (current && !this.cwd) {
-      error = "No terminal is focused.";
-    } else {
-      try {
-        const args = project ? ["project", project] : VIEWS[view][1];
-        const out = await this.burnlog([...args, PERIODS[period][1]], current ? { cwd: this.cwd } : {});
-        // A project in a list has its ID after a tab.
-        lines = out.trimEnd().split("\n").map((line) => line.split("\t"));
-      } catch (e) {
-        error = e.message;
-      }
+  wanted() {
+    return [...(this.project ? ["--project", this.project] : [SCOPES[this.scope][1]]), PERIODS[this.period][1]];
+  }
+
+  async fetch() {
+    const args = this.wanted(), key = args.join(" "), reports = this.reports;
+    let report = null, error = null;
+    try {
+      report = JSON.parse(await this.burnlog(["report", ...args], args[0] === "--current" ? { cwd: this.cwd } : {}));
+      reports[key] = report;
+    } catch (e) {
+      error = e.message;
     }
-    if (view !== this.view || period !== this.period || project !== this.project) return; // something else was picked meanwhile
-    this.lines = lines;
+    if (key !== this.wanted().join(" ")) return; // something else was picked meanwhile
+    this.report = report ?? this.report;
     this.error = error;
+    this.loading = false;
   }
 
   load(cx) {
-    cx.spawn(async (cx) => {
-      await this.report();
+    const known = this.reports[this.wanted().join(" ")];
+    this.error = null;
+    this.row = -1;
+    this.loading = !known;
+    if (known) this.report = known;
+    else cx.spawn(async (cx) => {
+      await this.fetch();
       cx.notify();
     });
+    cx.notify();
   }
 
-  show(view, period, cx, project = null) {
-    this.view = (view + VIEWS.length) % VIEWS.length;
-    this.period = period % PERIODS.length;
-    this.project = project;
-    this.row = -1;
-    this.lines = [];
-    this.error = null;
+  // Any of scope, period and project; what isn't given stays.
+  go(to, cx) {
+    if (to.scope === 0 && !this.cwd) return;
+    Object.assign(this, to);
     this.load(cx);
+  }
+
+  sections() {
+    return [this.report?.project ? "Sessions" : "Projects", "Models", "Why"];
+  }
+
+  turn(section, cx) {
+    this.section = (section + 3) % 3;
+    this.row = -1;
     cx.notify();
   }
 
   move(step, cx) {
-    const rows = this.lines.flatMap(([, project], i) => (project ? [i] : []));
-    if (!rows.length) return;
-    const at = rows.indexOf(this.row);
-    this.row = rows[at < 0 ? (step > 0 ? 0 : rows.length - 1) : Math.min(Math.max(at + step, 0), rows.length - 1)];
+    const rows = this.section === 0 && !this.loading ? this.report?.projects ?? [] : [];
+    let at = this.row < 0 && step < 0 ? rows.length : this.row;
+    do at += step; while (rows[at] && !rows[at].id);
+    if (!rows[at]) return;
+    this.row = at;
+    this.scroll.scroll_to_item(at);
     cx.notify();
   }
 
@@ -112,29 +127,202 @@ export default class BurnLog extends View {
       try {
         const comma = await decimalComma();
         cx.write_to_clipboard(await this.burnlog(["export", PERIODS[this.period][1], "--tabs", ...(comma ? ["--decimal-comma"] : [])]));
-        this.status = "Copied: paste it into a spreadsheet";
+        this.copied = true;
+        cx.timer.after(3000, (cx) => { this.copied = false; cx.notify(); });
       } catch (e) {
-        this.error = `Copying failed: ${e.message}`;
+        this.error = `The table could not be copied: ${e.message}`;
       }
       cx.notify();
     });
   }
 
-  button(id, label, onClick) {
-    const t = theme();
-    return div().id(id).px(10).py(4).rounded(6).cursor_pointer().text_color(t.muted)
-      .hover((s) => s.text_color(t.foreground)).on_click(onClick).child(label);
+  key(e, cx) {
+    const { key } = e;
+    if (key === "escape") return closeOverlay(props().overlay);
+    if (key === "backspace" && this.project) return this.go({ project: null }, cx);
+    if (key === "up") return this.move(-1, cx);
+    if (key === "down") return this.move(1, cx);
+    if (key === "enter" && this.row >= 0) return this.go({ project: this.report.projects[this.row].id }, cx);
+    if (key === "left") return this.turn(this.section - 1, cx);
+    if (key === "right") return this.turn(this.section + 1, cx);
+    if (key === "p") return this.go({ period: (this.period + 1) % PERIODS.length }, cx);
+    if (key === "c") return this.copy(cx);
+    if (key in { 1: 0, 2: 0, 3: 0 }) return this.go({ scope: key - 1, project: null }, cx);
   }
 
-  tabs(id, names, picked, pick) {
+  // One choice out of a few, side by side in a shared frame.
+  choice(id, names, picked, pick, off = -1) {
     const t = theme();
-    return names.map(([name], i) =>
-      div().id(`${id}-${i}`).px(10).py(4).rounded(6).cursor_pointer()
-        .bg(i === picked ? t.selected : t.popover)
-        .text_color(i === picked ? t.foreground : t.muted)
-        .hover((s) => s.text_color(t.foreground))
-        .on_click((_e, cx) => pick(i, cx))
-        .child(name));
+    return h_flex().flex_none().p(2).gap(2).rounded(8).bg(t.background).children(names.map((name, i) =>
+      div().id(`${id}-${i}`).px(10).py(4).rounded(6).whitespace_nowrap()
+        .bg(i === picked ? t.selected : t.background)
+        .text_color(i === off ? t.dim : i === picked ? t.foreground : t.muted)
+        .when(i === off, (el) => el.tooltip("BurnLog was opened without a focused terminal"))
+        .when(i !== off, (el) => el.cursor_pointer().hover((s) => s.text_color(t.foreground)).on_click((_e, cx) => pick(i, cx)))
+        .child(name)));
+  }
+
+  link(id, label, onClick) {
+    const t = theme();
+    return div().id(id).flex_none().px(8).py(4).rounded(6).cursor_pointer().whitespace_nowrap().text_color(t.muted)
+      .hover((s) => s.bg(t.hover).text_color(t.foreground)).on_click(onClick).child(label);
+  }
+
+  back() {
+    return this.link("back", "‹ Back", (_e, cx) => this.go({ project: null }, cx)).ml(-8);
+  }
+
+  mono(el) {
+    return el.font_family(settings().font_family ?? "JetBrains Mono");
+  }
+
+  title(r) {
+    const count = r.projects?.filter((row) => row.id).length;
+    return h_flex().h(22).flex_1().min_w(0).gap(4).items_center()
+      .when(Boolean(this.project), (el) => el.child(this.back()))
+      .child(div().flex_1().min_w(0).truncate().text_size(14).font_medium().text_color(theme().foreground)
+        .child(r.name ?? `${count} ${count === 1 ? "project" : "projects"}`));
+  }
+
+  cost(r, size) {
+    return div().id("cost").text_size(size).line_height(`${size + 8}px`).font_semibold().text_color(theme().foreground)
+      .tooltip("≈ is estimated from list prices, + means that some usage has no price")
+      .child(r.total.cost === "?" ? "No price" : r.total.cost + (r.total.partial ? "+" : ""));
+  }
+
+  summary(r) {
+    const t = theme(), { total } = r;
+    const line = (value, rest) => h_flex().gap(6).items_baseline().whitespace_nowrap()
+      .child(div().font_medium().text_color(t.foreground).child(value)).child(div().text_color(t.muted).child(rest));
+    const note = total.cost === "?" ? "These agents record no prices"
+      : total.partial ? `At API prices; ${total.unpriced_tokens} tokens have none`
+        : "At API prices, not subscription fees";
+    return v_flex().w(270).flex_none().gap(3)
+      .child(h_flex().child(this.title(r)))
+      .child(this.cost(r, 34))
+      .child(div().text_size(11).text_color(t.muted).child(note))
+      .child(div().h(6))
+      .child(line(`${total.hours} hours`, total.agent_hours === total.hours ? "of agent work" : `${total.agent_hours} over all agents`))
+      .child(line(`${total.tokens} tokens`, total.cache === "?" ? "" : `${total.cached} of them cached`));
+  }
+
+  chart(r) {
+    const t = theme();
+    const peak = r.columns.findIndex((c) => c.size === 1);
+    return v_flex().flex_1().min_w(0).gap(4)
+      .child(div().text_size(11).text_color(t.muted).child(`${r.measure} by ${r.by}, ${r.dates}`))
+      .child(div().h(14))
+      .child(h_flex().h(CHART).items_end().border_b_1().border_color(t.border).children(r.columns.map((c, i) =>
+        v_flex().id(`column-${i}`).relative().flex_1().min_w(0).h_full().justify_end().items_center().rounded_t(3)
+          .tooltip(c.cost ? `${c.name}: ${c.cost}, ${c.tokens} tokens` : `${c.name}: no usage`)
+          .hover((s) => s.bg(t.hover))
+          .when(i === peak, (el) => el.child(h_flex().absolute().top(-17).left(-40).right(-40).justify_center()
+            .text_size(11).text_color(t.muted).whitespace_nowrap().child(r.measure === "Cost" ? c.cost : c.tokens)))
+          .when(c.size > 0, (el) => el.child(div().w("70%").max_w(24).h(Math.max(2, c.size * CHART)).rounded_t(3).bg(t.accent))))))
+      .child(h_flex().h(14).children(r.columns.map((c) =>
+        h_flex().flex_1().min_w(0).justify_center().whitespace_nowrap().text_size(11).text_color(t.muted).child(c.label))));
+  }
+
+  bar(share, most, width) {
+    return div().w(width).flex_none().child(div().w(share && Math.max(2, width * share / most)).h(8).rounded_r(3).bg(theme().accent));
+  }
+
+  // columns: [title, width (0: the rest), cell, "number" | "cost" | "bar"]; most: the share of a full bar
+  table(id, columns, rows, most = rows[0].share, scroll = true) {
+    const t = theme();
+    const cell = (width, kind) => (width ? div().w(width).flex_none() : div().flex_1().min_w(0)).truncate()
+      .when(kind === "number" || kind === "cost", (el) => el.text_right())
+      .when(kind === "cost", (el) => el.pr(PLUS));
+    const head = h_flex().flex_none().px(8).pb(4).gap(12).text_size(11).text_color(t.muted)
+      .children(columns.map(([title, width, , kind]) => cell(width, kind).child(title)));
+    const body = rows.map((row, i) =>
+      h_flex().id(`${id}-${i}`).h(28).flex_none().px(8).gap(12).items_center().rounded(6).text_color(t.foreground)
+        .when(Boolean(row.id), (el) => el.cursor_pointer().bg(i === this.row ? t.selected : t.popover)
+          .hover((s) => s.bg(i === this.row ? t.selected : t.hover))
+          .on_click((_e, cx) => this.go({ project: row.id }, cx)))
+        .children(columns.map(([, width, show, kind]) => {
+          if (kind === "bar") return this.bar(row.share, most || 1, width);
+          const el = cell(width, kind).child(show(row) || " ");
+          // The "+" hangs outside the digits, so they stay aligned.
+          return kind ? this.mono(el).relative().when(kind === "cost" && row.partial, (el) => el.child(div().absolute().top(0).right(0).child("+"))) : el;
+        })));
+    return scroll
+      ? v_flex().flex_1().min_h(0).child(head)
+        .child(v_flex().id(`${id}-rows`).flex_1().min_h(0).mr(-12).pr(12).overflow_y_scrollbar().track_scroll(this.scroll).children(body))
+      : v_flex().flex_none().child(head).children(body);
+  }
+
+  breakdown(r) {
+    const t = theme();
+    const cost = ["Cost", 92, (row) => row.cost, "cost"];
+    const tokens = ["Tokens", 64, (row) => row.tokens, "number"];
+    const hours = ["Hours", 48, (row) => row.hours, "number"];
+    const share = ["Share", 44, (row) => `${Math.round(row.share * 100)}%`, "number"];
+    const bar = ["", 130, null, "bar"];
+    if (this.section === 1) {
+      return this.table("models", [
+        ["Model", 0, (row) => row.name], ["Agent", 86, (row) => row.agent], bar, cost, tokens,
+        ["Input", 60, (row) => row.input, "number"], ["Output", 60, (row) => row.output, "number"], ["Cache", 60, (row) => row.cache, "number"],
+      ], r.models);
+    }
+    if (this.section === 0 && r.project) {
+      return this.table("sessions", [
+        ["Costliest sessions", 130, (row) => row.name], ["Agent", 86, (row) => row.agent], ["Model", 150, (row) => row.model],
+        ["Branch", 0, (row) => row.branch], cost, hours, tokens,
+      ], r.sessions);
+    }
+    if (this.section === 0) {
+      return this.table("projects", [
+        ["Project", 0, (row) => row.name], bar, share, cost, hours, ["All agents", 72, (row) => row.agent_hours, "number"], tokens,
+        ["", 8, (row) => (row.id ? "›" : "")],
+      ], r.projects);
+    }
+    if (!r.why) return div().px(8).text_color(t.muted).child("Nothing here has a known cost.");
+    const parts = (id, title, rows) => this.table(id, [
+      [title, 0, (row) => row.name], ["", 240, null, "bar"], share, cost,
+    ], rows.map(([name, cost, share]) => ({ name, cost, share })), 1, false);
+    return v_flex().id("why").flex_1().min_h(0).overflow_y_scrollbar().gap(14)
+      .child(parts("parts", "Spent on", r.why.parts))
+      .when(r.why.causes.length > 0, (el) => el.child(parts("causes", "Of that, and these overlap", r.why.causes)))
+      .child(v_flex().px(8).gap(4).text_color(t.muted).children(r.why.notes));
+  }
+
+  empty(r) {
+    const t = theme();
+    const [words, label, to] = this.period !== ALL_TIME
+      ? ["in this period", "Show all time", { period: ALL_TIME }]
+      : ["yet", "Show all projects", { scope: 2, project: null }];
+    return v_flex().flex_1().items_center().justify_center().gap(8)
+      .child(div().text_color(t.muted).child(`${r.name ? `${r.name} has no` : "No"} usage ${words}.`))
+      .when(this.period !== ALL_TIME || this.scope !== 2, (el) => el.child(this.link("instead", label, (_e, cx) => this.go(to, cx))))
+      .when(Boolean(this.project), (el) => el.child(this.back()));
+  }
+
+  content(r) {
+    const t = theme();
+    if (!r) return [div().flex_1().text_color(t.muted).child(this.error ? "" : "Reading the stored history…")];
+    if (!r.total) return [this.empty(r)];
+    const short = this.size && this.size.height < 460; // no room for the chart above a list
+    return [
+      short ? h_flex().flex_none().items_center().gap(12).px(8).child(this.title(r)).child(this.cost(r, 16))
+        : h_flex().flex_none().items_start().gap(24).px(8).child(this.summary(r)).child(this.chart(r)),
+      h_flex().flex_none().gap(18).px(8).border_b_1().border_color(t.border).children(this.sections().map((name, i) =>
+        div().id(`section-${i}`).py(6).cursor_pointer().border_b(2)
+          .border_color(i === this.section ? t.accent : t.popover)
+          .text_color(i === this.section ? t.foreground : t.muted)
+          .hover((s) => s.text_color(t.foreground))
+          .on_click((_e, cx) => this.turn(i, cx)).child(name))),
+      this.breakdown(r),
+    ];
+  }
+
+  hints() {
+    const t = theme();
+    const opens = this.section === 0 && this.report?.projects;
+    const keys = [["← →", "views"], ...(opens ? [["↑ ↓ Enter", "open"]] : []), ...(this.project ? [["Backspace", "back"]] : []),
+      ["P", "period"], ["1 2 3", "projects"], ["Esc", "close"]];
+    return keys.map(([key, does]) => h_flex().gap(5).flex_none().whitespace_nowrap()
+      .child(div().text_color(t.muted).child(key)).child(div().text_color(t.dim).child(does)));
   }
 
   render() {
@@ -142,49 +330,24 @@ export default class BurnLog extends View {
     return v_flex()
       .id("burnlog")
       .track_focus(this.handle)
-      .on_key_down((e, cx) => {
-        if (e.key === "escape") return closeOverlay(props().overlay);
-        if (e.key === "backspace" && this.project) return this.show(this.view, this.period, cx);
-        if (e.key === "up") return this.move(-1, cx);
-        if (e.key === "down") return this.move(1, cx);
-        if (e.key === "enter" && this.row >= 0) return this.show(this.view, this.period, cx, this.lines[this.row][1]);
-        if (e.key === "c") return this.copy(cx);
-        if (e.key === "left") return this.show(this.view - 1, this.period, cx);
-        if (e.key === "right") return this.show(this.view + 1, this.period, cx);
-        if (e.key === "p") return this.show(this.view, this.period + 1, cx, this.project);
-      })
+      .on_key_down((e, cx) => this.key(e, cx))
+      .on_size_change((size, cx) => { this.size = size; cx.notify(); })
       .size_full()
       .min_h(0)
-      .p(18)
-      .gap(12)
+      .p(16)
+      .gap(14)
       .bg(t.popover)
-      .text_size(12)
-      .child(
-        h_flex().gap(4).items_center()
-          .children(this.tabs("view", VIEWS, this.view, (i, cx) => this.show(i, this.period, cx)))
-          .child(div().flex_1())
-          .child(div().text_color(t.dim).child(this.machine ? `${this.machine} · ${this.status}` : this.status)),
-      )
-      .child(h_flex().gap(4).items_center()
-        .when(Boolean(this.project), (el) => el.child(this.button("back", "← Back", (_e, cx) => this.show(this.view, this.period, cx))))
-        .children(this.tabs("period", PERIODS, this.period, (i, cx) => this.show(this.view, i, cx, this.project)))
+      .text_size(12.5)
+      .child(h_flex().flex_none().items_center().gap(8)
+        .child(this.choice("scope", SCOPES.map(([name]) => name), this.scope,
+          (scope, cx) => this.go({ scope, project: null }, cx), this.cwd ? -1 : 0))
         .child(div().flex_1())
-        .child(this.button("copy", "Copy monthly table", (_e, cx) => this.copy(cx))))
-      .when(Boolean(this.error), (el) => el.child(div().text_color(t.blocked).child(this.error)))
-      .child(
-        v_flex().id("report").flex_1().min_h(0).overflow_y_scrollbar()
-          .font_family(settings().font_family ?? "JetBrains Mono")
-          .children(this.lines.map(([line, project], i) => {
-            const bar = line.match(/█*$/)[0].length;
-            return h_flex().id(`row-${i}`).h(20).flex_none().whitespace_nowrap()
-              .text_color(/^[A-Z ]+$/.test(line) ? t.accent : t.foreground) // table headings
-              .when(Boolean(project), (el) => el.cursor_pointer().rounded(4)
-                .bg(i === this.row ? t.selected : t.popover)
-                .hover((s) => s.bg(t.selected))
-                .on_click((_e, cx) => this.show(this.view, this.period, cx, project)))
-              .child(line.slice(0, line.length - bar) || " ")
-              .when(bar > 0, (el) => el.child(div().w(bar * 8).h(12).rounded(2).bg(t.accent)));
-          })),
-      );
+        .child(this.choice("period", PERIODS.map(([name]) => name), this.period, (period, cx) => this.go({ period }, cx))))
+      .when(Boolean(this.error), (el) => el.child(div().flex_none().px(8).text_color(t.blocked).child(this.error)))
+      .child(v_flex().flex_1().min_h(0).gap(12).opacity(this.loading && this.report ? 0.5 : 1).children(this.content(this.report)))
+      .child(h_flex().flex_none().items_center().gap(14).px(8).text_size(11).children(this.hints())
+        .child(div().flex_1())
+        .child(div().whitespace_nowrap().text_color(t.dim).child(this.machine ? `${this.machine}: ${this.status}` : this.status))
+        .child(this.link("copy", this.copied ? "Copied, paste it into a spreadsheet" : "Copy monthly table (C)", (_e, cx) => this.copy(cx))));
   }
 }

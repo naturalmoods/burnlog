@@ -40,7 +40,27 @@ The same reports work from a shell, in the cloned folder:
 
 `--daily` and `--monthly` are the current day and month, and `--last-month` the one before, in the machine's time zone; the default is `--all-time`. Every report starts with the dates it covers. `history` shows a month by days, a day by hours, and all time by months.
 
+`report` prints what the dialog shows, as JSON.
+
 In a Herdr terminal, `projects` and `models` list only projects open in Herdr; `--all-projects` lists every Git project (plain folders show only while open).
+
+## The dialog
+
+The buttons at the top left pick whose usage you see: the project of the terminal you opened BurnLog from, the projects open in Herdr, or everything. "All projects" also lists plain folders, and usage without a project as "No project", so the rows add up to the total.
+
+![The costliest sessions of a project](sessions.png)
+
+The columns show the cost per month, day or hour, or the tokens when nothing has a price; point at one for its exact numbers. Projects and models are sorted by cost. In a project, Sessions lists the ten costliest by the time they were last used.
+
+| Key | |
+| --- | --- |
+| `Left`, `Right` | switch between projects or sessions, models and why |
+| `Up`, `Down`, `Enter` | pick and open a project |
+| `Backspace` | back to the list |
+| `1`, `2`, `3` | this project, open projects, all projects |
+| `P` | next period |
+| `C` | copy the [monthly table](#monthly-table) |
+| `Esc` | close |
 
 ## Reading the numbers
 
@@ -65,8 +85,8 @@ The Claude estimate covers cache reads and writes, web searches, long Haiku 5.5 
 
 ## Hours
 
-- **HOURS**: how long agents worked on the project. When several work at once, the time counts once.
-- **AGENT HOURS**: the time of every agent and Claude Code subagent added up. More than HOURS means they worked in parallel.
+- **HOURS**, **Hours**: how long agents worked on the project. When several work at once, the time counts once.
+- **AGENT HOURS**, **All agents**: the time of every agent and Claude Code subagent added up. More than HOURS means they worked in parallel.
 
 This is the agents' time, not yours, and an estimate: the time between two calls counts if it is at most 5 minutes. A longer break doesn't count, and neither does a single step that takes longer, such as a long test run. For Claude Code the result is close to the turn times it records itself.
 
