@@ -102,11 +102,11 @@ export default class BurnLog extends View {
   }
 
   sections() {
-    return [this.report?.project ? "Sessions" : "Projects", "Models", "Why"];
+    return [this.report?.project ? "Sessions" : "Projects", "Models", "Skills", "Why"];
   }
 
   turn(section, cx) {
-    this.section = (section + 3) % 3;
+    this.section = (section + 4) % 4;
     this.row = -1;
     cx.notify();
   }
@@ -191,9 +191,9 @@ export default class BurnLog extends View {
   }
 
   summary(r) {
-    const t = theme(), { total } = r;
+    const t = theme(), { total } = r, top = r.top_skills?.[0];
     const line = (value, rest) => h_flex().gap(6).items_baseline().whitespace_nowrap()
-      .child(div().font_medium().text_color(t.foreground).child(value)).child(div().text_color(t.muted).child(rest));
+      .child(div().min_w(0).truncate().font_medium().text_color(t.foreground).child(value)).child(div().flex_none().text_color(t.muted).child(rest));
     const note = total.cost === "?" ? "These agents record no prices"
       : total.partial ? `At API prices; ${total.unpriced_tokens} tokens have none`
         : "At API prices, not subscription fees";
@@ -203,7 +203,8 @@ export default class BurnLog extends View {
       .child(div().text_size(11).text_color(t.muted).child(note))
       .child(div().h(6))
       .child(line(`${total.hours} hours`, total.agent_hours === total.hours ? "of agent work" : `${total.agent_hours} over all agents`))
-      .child(line(`${total.tokens} tokens`, total.cache === "?" ? "" : `${total.cached} of them cached`));
+      .child(line(`${total.tokens} tokens`, total.cache === "?" ? "" : `${total.cached} of them cached`))
+      .when(Boolean(top), (el) => el.child(line(top.name, `top skill, ${top.uses} ${top.uses === "1" ? "use" : "uses"}`)));
   }
 
   chart(r) {
@@ -276,6 +277,16 @@ export default class BurnLog extends View {
         ["Project", 0, (row) => row.name], bar, share, cost, hours, ["All agents", 72, (row) => row.agent_hours, "number"], tokens,
         ["", 8, (row) => (row.id ? "›" : "")],
       ], r.projects);
+    }
+    if (this.section === 2) {
+      if (!r.skills?.length) return div().px(8).text_color(t.muted).child("No skills were used here.");
+      const skills = (id, title, rows, scroll) => this.table(id, [
+        [title, 0, (row) => row.name], bar, share, ["Uses", 48, (row) => row.uses, "number"], cost, tokens,
+      ], rows, rows[0].share, scroll);
+      if (r.skills.length <= 10) return skills("skills", "Skills by cost", r.skills);
+      return v_flex().id("skills-view").flex_1().min_h(0).overflow_y_scrollbar().gap(14)
+        .child(skills("top-skills", "Top 10 by uses", r.top_skills, false))
+        .child(skills("skills", "All skills by cost", r.skills, false));
     }
     if (!r.why) return div().px(8).text_color(t.muted).child("Nothing here has a known cost.");
     const parts = (id, title, rows) => this.table(id, [

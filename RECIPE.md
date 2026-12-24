@@ -1,6 +1,6 @@
 # BurnLog
 
-What each project cost, how many hours your agents worked on it, and why it cost that much: long chats, subagents, expired caches. One dialog over the whole history of Claude Code, Codex, Pi and Antigravity, kept after the transcripts are gone, with a monthly table for your invoice. It reads local files only: no login, no network.
+What each project cost, how many hours your agents worked on it, which skills they used, and why it cost that much: long chats, subagents, expired caches. One dialog over the whole history of Claude Code, Codex, Pi and Antigravity, kept after the transcripts are gone, with a monthly table for your invoice. It reads local files only: no login, no network.
 
 ![BurnLog](preview.png)
 
@@ -9,9 +9,9 @@ What each project cost, how many hours your agents worked on it, and why it cost
 A centered dialog, 860 px wide and 76% of the window high, on `popover` with 16 px padding and 12.5 px text. From top to bottom:
 
 1. Two groups of buttons on `background`, the picked one on `selected`: This project, Open projects, All projects at the left; Today, This month, Last month, All time at the right.
-2. The summary. At the left the project's name, or how many projects there are; the cost in 34 px; a note in `muted` that these are API prices; hours, and tokens with the share that was cached. At the right the cost over time as columns in `accent`, at most 24 px wide and 96 px high, on a `border` line, with some months, days or hours labelled under it and the amount above the highest one. Pointing at a column shows its name, cost and tokens.
-3. Tabs with an `accent` underline: Projects (Sessions in a project), Models, Why.
-4. The picked table in 28 px rows, sorted by cost, headings in `muted`, numbers in the terminal font and aligned right, with a "+" hanging outside. Projects, models and causes have an 8 px bar in `accent`. Rows that open have a "›". Only the rows scroll.
+2. The summary. At the left the project's name, or how many projects there are; the cost in 34 px; a note in `muted` that these are API prices; hours, tokens with the share that was cached, and the skill used most often. At the right the cost over time as columns in `accent`, at most 24 px wide and 96 px high, on a `border` line, with some months, days or hours labelled under it and the amount above the highest one. Pointing at a column shows its name, cost and tokens.
+3. Tabs with an `accent` underline: Projects (Sessions in a project), Models, Skills, Why.
+4. The picked table in 28 px rows, sorted by cost, headings in `muted`, numbers in the terminal font and aligned right, with a "+" hanging outside. Projects, models, skills and causes have an 8 px bar in `accent`. Rows that open have a "›". Only the rows scroll. With more than ten skills, Skills starts with "Top 10 by uses", then "All skills by cost", and both scroll together.
 5. In 11 px, the keys at the left; at the right "Collecting new usage…", then "Up to date" or "Not updated", after the machine's name when the space is on another one; and "Copy monthly table (C)".
 
 Below 460 px of height, the summary shrinks to one line with the name and the cost. Errors are a line in `blocked` under the buttons.
@@ -19,7 +19,7 @@ Below 460 px of height, the summary shrinks to one line with the name and the co
 ## How it behaves
 
 - Opening shows the stored numbers at once, collects new usage in the background, then shows them again.
-- One call brings all three tables, so switching between them is instant. A new period or project dims the old numbers until its own arrive; what was already shown comes back at once.
+- One call brings all four tables, so switching between them is instant. A new period or project dims the old numbers until its own arrive; what was already shown comes back at once.
 - In a list of projects, a click opens a project; so do Up, Down and Enter, with the picked row on `selected` and scrolled into view. "‹ Back" or Backspace returns to the list.
 - "Copy monthly table" or C copies the period's usage by month and project, tab-separated, with the decimal sign of the computer the app runs on.
 - "This project" is the project of the terminal that was focused when the dialog opened. Without one it is off, and the dialog starts on All projects.
@@ -47,5 +47,5 @@ Below 460 px of height, the summary shrinks to one line with the name and the co
 
 - `herdr-app check mods/burnlog` passes.
 - Ctrl+Shift+M opens the dialog, and it ends on "Up to date".
-- Right goes through the three tabs, and "Open projects" lists only projects with a terminal in Herdr.
+- Right goes through the four tabs, and "Open projects" lists only projects with a terminal in Herdr.
 - Collecting twice changes nothing the second time.

@@ -54,7 +54,7 @@ The columns show the cost per month, day or hour, or the tokens when nothing has
 
 | Key | |
 | --- | --- |
-| `Left`, `Right` | switch between projects or sessions, models and why |
+| `Left`, `Right` | switch between projects or sessions, models, skills and why |
 | `Up`, `Down`, `Enter` | pick and open a project |
 | `Backspace` | back to the list |
 | `1`, `2`, `3` | this project, open projects, all projects |
@@ -106,6 +106,25 @@ The Why view, also part of every project's page, splits the known costs in two w
 
 Subagents and pauses are known only for sessions whose transcript still existed when a BurnLog with this view first collected them; the report says from when.
 
+## Skills
+
+The Skills view, also part of a project's page on the command line, lists how often each skill was loaded and what the work with it cost: the usage from loading it to your next message. It is not what the skill's own text costs.
+
+| Agent | A skill counts as used when |
+| --- | --- |
+| Claude Code | Claude loads it or you type it as a command. Claude Code itself records which usage belongs to it, subagents included |
+| Pi | Pi reads its `SKILL.md`, or you type `/skill:name` |
+| Codex | Codex prints its `SKILL.md` in a shell |
+| Antigravity | it reads the `SKILL.md` |
+
+The top skill in the dialog's summary is the one used most often. With more than ten skills, the view starts with the ten used most, and their share is that of all uses. The full list is sorted by cost, and its share is that of the whole cost.
+
+- When several skills are loaded together, the usage is put down to the last one. The others show `?` as their cost if they were never used alone.
+- Several reads of one skill before your next message count once. Reading a `SKILL.md` in order to edit it counts as a use too.
+- Older Claude Code versions don't mark a skill typed as a command, so its uses can be too low or `?`. Skills you name yourself in Codex may be missing for the same reason.
+- A plugin's skill is listed without the plugin's name, because only Claude Code records that. Skills of the same name from different plugins share a row.
+- Skills are known only for sessions whose transcript still existed when a BurnLog with this view first collected them.
+
 ## Monthly table
 
 `export` writes one row per month and project: tokens, cost in dollars, the tokens that have no price, and hours. Usage without a project is in the row `(no project)`, so the rows add up to everything.
@@ -118,7 +137,7 @@ History is stored in `$XDG_STATE_HOME/burnlog/burnlog.sqlite3` (normally `~/.loc
 
 BurnLog reads the local session files of Codex, Claude Code, Pi and Antigravity, and Antigravity's list of conversations for their folders. It stores:
 
-- session and record IDs, timestamps, agent and model names, branch names, source versions
+- session and record IDs, timestamps, agent, model and skill names, branch names, source versions
 - token counts, and recorded or estimated costs
 - what identifies the repository, local checkout paths, and the paths of the session files it has read
 

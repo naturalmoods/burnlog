@@ -200,12 +200,21 @@ class Store:
                 PRIMARY KEY (agent, session_id, evidence_id),
                 FOREIGN KEY (agent, session_id) REFERENCES sessions(agent, session_id) ON DELETE CASCADE
             );
+            CREATE TABLE IF NOT EXISTS skill_uses (
+                agent TEXT NOT NULL,
+                evidence_id TEXT NOT NULL,
+                session_id TEXT NOT NULL,
+                skill TEXT NOT NULL,
+                timestamp TEXT,
+                PRIMARY KEY (agent, evidence_id),  -- without the session: a resumed one copies the uses
+                FOREIGN KEY (agent, session_id) REFERENCES sessions(agent, session_id) ON DELETE CASCADE
+            );
             """
         )
 
         # Columns newer than the first release. A NULL thread means it isn't known.
         for table, column in (("usage_records", "thread TEXT"), ("usage_records", "cache_write_1h_tokens INTEGER"),
-                              ("sessions", "branch TEXT")):
+                              ("usage_records", "skill TEXT"), ("sessions", "branch TEXT")):
             if column.split()[0] not in {row["name"] for row in self.db.execute(f"PRAGMA table_info({table})")}:
                 self.db.execute(f"ALTER TABLE {table} ADD COLUMN {column}")
 
@@ -407,6 +416,7 @@ class Store:
         usage: list[dict],
         model_events: list[dict],
         branch: str | None = None,
+        skill_uses: list[tuple] = (),
     ) -> int:
         """Upsert one parsed session and return the number of changed usage rows.
 
@@ -431,7 +441,7 @@ class Store:
                 "provider", "model", "timestamp", "input_tokens", "output_tokens",
                 "cache_read_tokens", "cache_write_tokens", "total_tokens", "cost_input",
                 "cost_output", "cost_cache_read", "cost_cache_write", "cost_total",
-                "cost_provenance", "thread", "cache_write_1h_tokens",
+                "cost_provenance", "thread", "cache_write_1h_tokens", "skill",
             )
             assignments = ", ".join(f"{name}=excluded.{name}" for name in columns)
             differs = " OR ".join(f"usage_records.{name} IS NOT excluded.{name}" for name in columns)
@@ -458,6 +468,9 @@ class Store:
                     (agent, session_id, event["evidence_id"], event.get("provider"),
                      event["model"], event.get("timestamp")),
                 )
+            self.db.executemany(
+                "INSERT OR IGNORE INTO skill_uses(agent, session_id, evidence_id, skill, timestamp) VALUES (?, ?, ?, ?, ?)",
+                [(agent, session_id, *use) for use in skill_uses])
             return changed
 
     def sessions(self) -> list[dict]:
@@ -511,7 +524,7 @@ def _read_jsonl(path: Path) -> tuple[list[dict], int]:
 
 
 # Raise it when a collector starts reading something new, so every file is read once more.
-_READER = 2
+_READER = 3
 
 
 def _unread(store: Store, path: Path) -> str | None:
@@ -660,6 +673,37 @@ def _usage(evidence_id: str, provider=None, model=None, timestamp=None, **values
     }
 
 
+def _skill_files(text) -> list[str]:
+    """The skills whose SKILL.md a text names: a skill is called what its folder is."""
+    return re.findall(r"([^/\\\s'\"]+)[/\\]SKILL\.md\b", text) if isinstance(text, str) else []
+
+
+def _follow_skills(rows: list[dict], asked, loaded) -> tuple[list[tuple], dict[int, str | None]]:
+    """Skill uses, and by id() of a row the skill at work there, by Claude Code's own rule: from loading it
+    to the next message of the user. asked(row) tells such a message, loaded(row) lists (evidence, skill)."""
+    uses, at_work, seen, skill = [], {}, set(), None
+    for row in rows:
+        if asked(row):
+            seen, skill = set(), None
+        at_work[id(row)] = skill
+        for evidence, name in loaded(row):
+            skill = name
+            if name not in seen:  # a long file is read in parts
+                seen.add(name)
+                uses.append((f"{evidence}:{name}", name, row.get("timestamp") or row.get("created_at")))
+    return uses, at_work
+
+
+def _codex_skills(row: dict) -> list[tuple[str, str]]:
+    """Codex has no tool for skills or files; it prints SKILL.md in a shell."""
+    item = (row.get("payload") or {}).get("item")
+    if not isinstance(item, dict) or item.get("type") != "CommandExecution" or item.get("exit_code") != 0:
+        return []
+    command = " ".join(map(str, item.get("command") or []))
+    printed = re.findall(r"(?:^|[;&|\n(]|-l?c)\s*(?:cat|head|tail|nl|sed -n)\b([^;&|\n>]*)", command)
+    return [(item.get("id"), name) for files in printed for name in _skill_files(files)]
+
+
 def collect_codex(store: Store, paths=None) -> dict:
     """Collect locally verified Codex 0.153.4--0.157.1 JSONL records."""
     result = {"files": 0, "sessions": 0, "usage_changed": 0, "incomplete": 0, "unattributed": 0}
@@ -684,6 +728,8 @@ def collect_codex(store: Store, paths=None) -> dict:
                 events.append({"evidence_id": f"turn:{payload.get('turn_id') or row.get('timestamp')}",
                                "provider": meta.get("model_provider"), "model": payload["model"],
                                "timestamp": row.get("timestamp")})
+        skill_uses, at_work = _follow_skills(
+            rows, lambda row: (row.get("payload") or {}).get("type") == "task_started", _codex_skills)
         usage = []
         for row in rows:
             if row.get("type") != "token_usage_record":
@@ -701,13 +747,13 @@ def collect_codex(store: Store, paths=None) -> dict:
                 cache_read_tokens=raw.get("cached_input_tokens"),
                 cache_write_tokens=raw.get("cache_write_input_tokens"),
                 total_tokens=raw.get("total_tokens"),
-            ))
+            ) | {"skill": at_work[id(row)]})
         project, cwd = _source_project(store, meta.get("cwd"))
         result["unattributed"] += project is None
         result["usage_changed"] += store.save_session(
             "codex", str(session_id), project, cwd, meta.get("cli_version"), meta.get("timestamp"),
             max((r.get("timestamp") or "" for r in rows), default=None), usage, events,
-            (meta.get("git") or {}).get("branch"),
+            (meta.get("git") or {}).get("branch"), skill_uses,
         )
         result["sessions"] += 1
         _mark_read(store, path, stamp, project)
@@ -716,6 +762,23 @@ def collect_codex(store: Store, paths=None) -> dict:
 
 def _sum_known(*values):
     return sum(values) if all(isinstance(v, int) for v in values) else None
+
+
+def _claude_skill_uses(rows: list[dict]) -> list[tuple]:
+    """(evidence, skill, timestamp) of every skill that Claude loaded or the user typed as a command."""
+    uses, failed = {}, set()
+    for row in rows:
+        content = (row.get("message") or {}).get("content")
+        for block in content if isinstance(content, list) else []:
+            if not isinstance(block, dict):
+                continue
+            if block.get("type") == "tool_use" and block.get("name") == "Skill":
+                uses[block.get("id")] = ((block.get("input") or {}).get("skill"), row.get("timestamp"))
+            elif block.get("type") == "tool_result" and block.get("is_error"):
+                failed.add(block.get("tool_use_id"))
+        if row.get("invokedSkill") and not row.get("sourceToolUseID"):  # typed; the others have a tool call
+            uses[row.get("uuid")] = (row["invokedSkill"].get("name"), row.get("timestamp"))
+    return [(evidence, *use) for evidence, use in uses.items() if evidence and use[0] and evidence not in failed]
 
 
 def collect_claude(store: Store, paths=None) -> dict:
@@ -755,7 +818,8 @@ def collect_claude(store: Store, paths=None) -> dict:
                                         raw.get("cache_read_input_tokens"), raw.get("cache_creation_input_tokens")),
                 cost=cost,
             ) | {"cost_provenance": "estimated" if cost else "unavailable",
-                 "thread": row.get("agentId") or "", "cache_write_1h_tokens": _hour_writes(raw)})
+                 "thread": row.get("agentId") or "", "cache_write_1h_tokens": _hour_writes(raw),
+                 "skill": row.get("attributionSkill")})
             if model and model != previous_model:
                 events.append({"evidence_id": f"message:{evidence}", "model": model,
                                "timestamp": row.get("timestamp")})
@@ -769,6 +833,7 @@ def collect_claude(store: Store, paths=None) -> dict:
             max((r.get("timestamp") or "" for r in assistants), default=None),
             _without_copies(store, "claude", str(session_id), started, usage), events,
             next((r["gitBranch"] for r in reversed(assistants) if r.get("gitBranch") not in (None, "", "HEAD")), None),
+            _claude_skill_uses(rows),
         )
         result["sessions"] += 1
         _mark_read(store, path, stamp, project)
@@ -776,6 +841,26 @@ def collect_claude(store: Store, paths=None) -> dict:
         _delete_copies(store, "claude")
     _price_stored_claude(store)
     return result
+
+
+def _pi_skills(row: dict, paths: dict[str, str]) -> list[tuple[str, str]]:
+    """Skills that Pi read, directly or in code, or that the user typed as a command. Collects the paths of read calls."""
+    message = row.get("message") or {}
+    content = message.get("content")
+    blocks = [block for block in content if isinstance(block, dict)] if isinstance(content, list) else []
+    if message.get("role") == "user":
+        texts = [content] if isinstance(content, str) else [block.get("text") or "" for block in blocks]
+        return [(row.get("id"), match[1]) for text in texts if (match := re.match(r'\s*<skill name="([^"]+)"', text))]
+    for block in blocks:
+        if block.get("type") == "toolCall" and block.get("name") == "read":
+            paths[block.get("id")] = (block.get("arguments") or {}).get("path")
+    if message.get("role") != "toolResult":
+        return []
+    reads = [] if message.get("isError") else [(message.get("toolCallId"), paths.get(message.get("toolCallId")))]
+    reads += [(call.get("id"), (call.get("arguments") or {}).get("path"))
+              for call in (message.get("nestedCalls") or {}).get("calls") or []
+              if call.get("name") == "read" and call.get("status") == "ok"]
+    return [(evidence, name) for evidence, path in reads for name in _skill_files(path)]
 
 
 def collect_pi(store: Store, paths=None) -> dict:
@@ -790,6 +875,9 @@ def collect_pi(store: Store, paths=None) -> dict:
         header = next((r for r in rows if r.get("type") == "session"), None)
         if not header or not (session_id := header.get("id")):
             continue
+        paths = {}
+        skill_uses, at_work = _follow_skills(
+            rows, lambda row: (row.get("message") or {}).get("role") == "user", lambda row: _pi_skills(row, paths))
         usage, events, active_provider, active_model = [], [], None, None
         for row in rows:
             if row.get("type") == "model_change":
@@ -809,7 +897,7 @@ def collect_pi(store: Store, paths=None) -> dict:
                     input_tokens=raw.get("input"), output_tokens=raw.get("output"),
                     cache_read_tokens=raw.get("cacheRead"), cache_write_tokens=raw.get("cacheWrite"),
                     total_tokens=raw.get("totalTokens"), cost=raw.get("cost"),
-                ))
+                ) | {"skill": at_work[id(row)]})
             elif row.get("type") == "compaction" and row.get("id"):
                 # Pi records compaction as a separate paid model call, not an assistant duplicate.
                 raw = row.get("usage") or {}
@@ -818,13 +906,14 @@ def collect_pi(store: Store, paths=None) -> dict:
                     input_tokens=raw.get("input"), output_tokens=raw.get("output"),
                     cache_read_tokens=raw.get("cacheRead"), cache_write_tokens=raw.get("cacheWrite"),
                     total_tokens=raw.get("totalTokens"), cost=raw.get("cost"),
-                ))
+                ) | {"skill": at_work[id(row)]})
         project, cwd = _source_project(store, header.get("cwd"))
         result["unattributed"] += project is None
         result["usage_changed"] += store.save_session(
             "pi", str(session_id), project, cwd, str(header.get("version")) if header.get("version") is not None else None,
             header.get("timestamp"), max((r.get("timestamp") or "" for r in rows), default=None),
             _without_copies(store, "pi", str(session_id), header.get("timestamp"), usage), events,
+            skill_uses=skill_uses,
         )
         result["sessions"] += 1
         _mark_read(store, path, stamp, project)
@@ -862,12 +951,19 @@ def collect_antigravity(store: Store, paths=None) -> dict:
         if not steps or len(path.parents) < 5:
             continue
         conversation, usage, events, previous_model = path.parents[2].name, [], [], None
+        failed = {id(row) for row, result in zip(rows, rows[1:]) if result.get("status") == "ERROR"}
+        skill_uses, at_work = _follow_skills(
+            rows, lambda row: row.get("type") == "USER_INPUT",
+            lambda row: [] if id(row) in failed else [
+                (f"{conversation}:{row.get('step_index')}", name) for call in row.get("tool_calls") or []
+                if call.get("name") == "read_file" for name in _skill_files((call.get("args") or {}).get("Path"))])
         for row in steps:
             tokens = row.get("input_tokens"), row.get("output_tokens"), row.get("cache_read_tokens")
             evidence, model = f"step:{row['step_index']}", row.get("model")
             # input_tokens excludes the cached part, so the three add up.
             usage.append(_usage(evidence, "google", model, row.get("created_at"), input_tokens=tokens[0],
-                                output_tokens=tokens[1], cache_read_tokens=tokens[2], total_tokens=_sum_known(*tokens)))
+                                output_tokens=tokens[1], cache_read_tokens=tokens[2], total_tokens=_sum_known(*tokens))
+                         | {"skill": at_work[id(row)]})
             if model and model != previous_model:
                 events.append({"evidence_id": evidence, "model": model, "timestamp": row.get("created_at")})
                 previous_model = model
@@ -875,7 +971,8 @@ def collect_antigravity(store: Store, paths=None) -> dict:
         result["unattributed"] += project is None
         times = [r.get("created_at") or "" for r in steps]
         result["usage_changed"] += store.save_session(
-            "antigravity", conversation, project, cwd, None, min(times), max(times), usage, events)
+            "antigravity", conversation, project, cwd, None, min(times), max(times), usage, events,
+            skill_uses=skill_uses)
         result["sessions"] += 1
         _mark_read(store, path, stamp, project)
     return result
@@ -1332,6 +1429,10 @@ def _print_project(store: Store, project: dict, period: str) -> None:
             print()
         _print_sessions(store, period, project["id"])
         print()
+        if skills := _skills(store, period, project["id"]):
+            _print_table(("SKILL", "USES", "TOTAL", "COST"), [
+                (row["key"], row["uses"], _human(row["total_tokens"]), _cost_cell(row)) for row in skills])
+            print()
         _print_history(store, period, project["id"])
 
 
@@ -1344,6 +1445,23 @@ def _grouped(store: Store, period: str, key: str, projects: str | list[str] | No
             FROM usage_records u JOIN sessions s ON s.agent=u.agent AND s.session_id=u.session_id
             WHERE 1{where} GROUP BY 1 HAVING SUM(u.total_tokens) > 0
             ORDER BY COALESCE(SUM(u.cost_total), 0) DESC, SUM(u.total_tokens) DESC""", params)]
+
+
+# Only Claude Code writes plugin:skill; without the plugin, the skill has one name for every agent.
+_SKILL_NAME = "substr(u.skill, instr(u.skill, ':') + 1)"
+
+
+def _skills(store: Store, period: str, projects: str | list[str] | None) -> list[dict]:
+    """Skills with their uses and the usage put down to them, costliest first."""
+    where, params = _scope(period, projects)
+    uses = dict(store.db.execute(
+        f"""SELECT {_SKILL_NAME}, COUNT(*) FROM skill_uses u JOIN sessions s ON s.agent=u.agent AND s.session_id=u.session_id
+            WHERE 1{where} GROUP BY 1 ORDER BY 2 DESC, 1""", params).fetchall())
+    rows = [row for row in _grouped(store, period, _SKILL_NAME, projects) if row["key"]]
+    # Of skills loaded together, only the last one has the usage put down to it.
+    rows += [{"key": skill, **dict.fromkeys(_TOKEN_KEYS), "cost_total": None, "unpriced": 0}
+             for skill in uses if skill not in {row["key"] for row in rows}]
+    return [{**row, "uses": str(uses.get(row["key"], "?"))} for row in rows]
 
 
 def _day(iso: str, year: bool = True) -> str:
@@ -1401,6 +1519,9 @@ def _report(store: Store, period: str, projects: str | list[str] | None, name: s
         return {"hours": f"{pair[0]:.1f}", "agent_hours": f"{pair[1]:.1f}"}
 
     history = _history(store, period, projects)
+    skills = _skills(store, period, projects)
+    counted = sorted((row for row in skills if row["uses"] != "?"), key=lambda row: -int(row["uses"]))
+    uses = sum(int(row["uses"]) for row in counted)
     report |= {
         "total": shown(total, **worked(_hours(store, period, "''", projects).get("", (0, 0))),
                        cached=f"{cached / total['total_tokens']:.0%}", unpriced_tokens=_human(total["unpriced_tokens"] or 0)),
@@ -1411,6 +1532,9 @@ def _report(store: Store, period: str, projects: str | list[str] | None, name: s
         "measure": "Cost" if any(row["cost_total"] for row in history) else "Tokens",
         "models": [shown(row, name=row["model"] or "?", agent=row["agent"])
                    for row in _grouped(store, period, "u.agent || ' ' || COALESCE(u.model, '')", projects)],
+        "skills": [shown(row, name=row["key"], uses=row["uses"]) for row in skills],
+        "top_skills": [shown(row, name=row["key"], uses=row["uses"]) | {"share": int(row["uses"]) / uses}
+                       for row in counted[:10]],
         "why": _why(store, period, projects),
     }
     if report["project"]:

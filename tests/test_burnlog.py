@@ -484,6 +484,87 @@ class BurnLogTests(unittest.TestCase):
         self.assertEqual(project, json.loads(self.report("report", "--current")))
         self.assertIsNone(json.loads(self.report("report", "--all", "--daily"))["total"])
 
+    def test_skills_count_uses_and_the_cost_of_their_work(self):
+        self.repo = self.root / "repo"
+        init_repo(self.repo)
+        path = self.claude_session("main", [(0, 0, 1000000)])
+        worked = self.claude_session("skill", [(1, 0, 500000)], attributionSkill="plugin:seo").read_text()
+        at = "2026-10-01T00:00:30Z"
+        call = lambda n, skill: {"type": "tool_use", "id": f"t{n}", "name": "Skill", "input": {"skill": skill}}
+        extra = [
+            {"type": "assistant", "sessionId": "chat", "timestamp": at, "message": {"id": "calls", "content": [
+                call(1, "plugin:dataviz"), call(2, "seo"), call(3, "missing")]}},
+            {"type": "user", "timestamp": at, "message": {"content": [
+                {"type": "tool_result", "tool_use_id": "t3", "is_error": True}]}},
+            {"type": "user", "uuid": "u1", "timestamp": at, "sourceToolUseID": "t2", "invokedSkill": {"name": "seo"}},
+            {"type": "user", "uuid": "u2", "timestamp": at, "invokedSkill": {"name": "seo"}, "message": {"content": "typed"}}]
+        path.write_text(path.read_text() + "".join(json.dumps(row) + "\n" for row in extra) + worked)
+        copy = self.root / "resumed.jsonl"
+        copy.write_text(path.read_text().replace('"chat"', '"resumed"'))
+        with Store(self.root / "xdg/burnlog/burnlog.sqlite3") as store:
+            collect_claude(store, [path, copy])
+        report = json.loads(self.report("report", "--current"))
+        self.assertEqual([("seo", "2", "≈$4.00", 1 / 3), ("dataviz", "1", "?", 0)],
+                         [(s["name"], s["uses"], s["cost"], s["share"])
+                          for s in report["skills"]])
+        self.assertEqual([("seo", "2", 2 / 3), ("dataviz", "1", 1 / 3)],
+                         [(s["name"], s["uses"], s["share"]) for s in report["top_skills"]])
+        self.assertRegex(self.report("current"), r"SKILL +USES +TOTAL +COST\nseo +2 +500\.0k +≈\$4\.00\ndataviz +1 +\? +\?\n")
+        self.assertEqual([], json.loads(self.report("report", "--current", "--daily")).get("skills", []))
+
+    def test_skills_of_the_other_agents_are_the_skill_files_they_read(self):
+        self.repo = self.root / "repo"
+        init_repo(self.repo)
+        at = "2026-10-01T00:00:00Z"
+
+        def write(path, rows):
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text("".join(json.dumps({"timestamp": at} | row) + "\n" for row in rows))
+            return path
+
+        def skills(agent):
+            usage = store.db.execute("SELECT skill FROM usage_records WHERE agent=? ORDER BY evidence_id", (agent,))
+            uses = store.db.execute("SELECT skill FROM skill_uses WHERE agent=? ORDER BY rowid", (agent,))
+            return [row[0] for row in uses], [row[0] for row in usage]
+
+        message = lambda n, role, **more: {"type": "message", "id": f"m{n}", "message": {"role": role, **more}}
+        read = lambda n, path, name="read": {"type": "toolCall", "id": f"c{n}", "name": name, "arguments": {"path": path}}
+        pi = write(self.root / "pi.jsonl", [
+            {"type": "session", "id": "s", "version": 3, "cwd": str(self.repo)},
+            message(1, "user", content="go"),
+            message(2, "assistant", content=[read(1, "/x/seo/SKILL.md"), read(2, "/x/gone/SKILL.md"),
+                                             read(3, "/x/edited/SKILL.md", "edit")]),
+            message(3, "toolResult", toolCallId="c1", isError=False),
+            message(4, "toolResult", toolCallId="c2", isError=True),
+            message(5, "toolResult", toolCallId="c3", isError=False),
+            message(6, "assistant", content=[read(4, "/x/seo/SKILL.md")]),
+            message(7, "toolResult", toolCallId="c4", isError=False, nestedCalls={"calls": [
+                {"id": "n1", "name": "read", "status": "ok", "arguments": {"path": "/x/herdr/SKILL.md"}}]}),
+            message(8, "assistant"),
+            message(90, "user", content=[{"type": "text", "text": '<skill name="typed" location="/x">'}]),
+            message(91, "assistant")])
+        command = lambda n, text, code=0: {"type": "event_msg", "payload": {"type": "item_completed", "item": {
+            "type": "CommandExecution", "id": f"e{n}", "command": ["bash", "-lc", text], "exit_code": code}}}
+        used = lambda n: {"type": "token_usage_record", "payload": {"response_id": f"r{n}", "usage": {"total_tokens": 1}}}
+        started = {"type": "event_msg", "payload": {"type": "task_started"}}
+        codex = write(self.root / "codex.jsonl", [
+            {"type": "session_meta", "payload": {"id": "s", "cwd": str(self.repo)}}, started, used(1),
+            command(1, "pwd; cat a/one/SKILL.md 2>/dev/null; sed -n '1,9p' a/two/SKILL.md"), used(2),
+            command(2, "rg x b/no/SKILL.md; cat > b/no/SKILL.md; git diff b/no/SKILL.md"), command(3, "cat b/no/SKILL.md", 1),
+            started, used(3), command(4, "cat a/three/SKILL.md"), used(4)])
+        step = lambda n, *calls: {"type": "PLANNER_RESPONSE", "step_index": n, "created_at": at, "tool_calls": [
+            {"name": name, "args": {"Path": f'"/x/{skill}/SKILL.md"'}} for name, skill in calls]}
+        antigravity = write(self.root / "agy/brain/talk/.system_generated/logs/transcript.jsonl", [
+            {"type": "USER_INPUT"}, step(1, ("read_file", "seo"), ("write_file", "no")), {"type": "GENERIC", "status": "DONE"},
+            step(2, ("read_file", "no")), {"type": "GENERIC", "status": "ERROR"}, {"type": "USER_INPUT"}, step(3)])
+        with Store(self.database) as store:
+            collect_pi(store, pi)
+            collect_codex(store, codex)
+            collect_antigravity(store, antigravity)
+            self.assertEqual((["seo", "herdr", "typed"], [None, "seo", "herdr", "typed"]), skills("pi"))
+            self.assertEqual((["one", "two", "three"], [None, "two", None, "three"]), skills("codex"))
+            self.assertEqual((["seo"], [None, "seo", None]), skills("antigravity"))
+
     def test_database_of_the_first_release_is_upgraded(self):
         self.repo = self.root / "repo"
         init_repo(self.repo)
@@ -492,7 +573,7 @@ class BurnLogTests(unittest.TestCase):
             with store.db:  # as an older version left it, priced with the exact cache writes
                 store.db.execute("UPDATE usage_records SET cost_input=NULL, cost_output=NULL, cost_cache_write=NULL")
                 for table, column in (("usage_records", "thread"), ("usage_records", "cache_write_1h_tokens"),
-                                      ("sessions", "branch")):
+                                      ("usage_records", "skill"), ("sessions", "branch")):
                     store.db.execute(f"ALTER TABLE {table} DROP COLUMN {column}")
         with Store(self.database) as store:
             collect_claude(store, [])  # the transcript is gone
