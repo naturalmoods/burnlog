@@ -1,6 +1,6 @@
 # BurnLog
 
-**What did this project cost, how many hours went into it, and why so much?** BurnLog answers that for Claude Code, Codex, Pi and Antigravity, in a dialog in the [Herdr app](https://github.com/herdrdev/herdr-app).
+**What did this project cost, how many hours went into it, and why so much?** BurnLog answers that for Claude Code, Codex, Pi, Antigravity and OpenCode, in a dialog in the [Herdr app](https://github.com/herdrdev/herdr-app).
 
 ![$354.79. Here’s why: what a project cost, how long agents worked on it, and what drove it up](preview.png)
 
@@ -8,7 +8,7 @@
 
 Most usage mods for Herdr show how much of your plan is left. BurnLog shows where the work went:
 
-- **Why it cost that much.** How much went on rereading the chat, storing it and answering, and how much long chats, subagents and expired caches added.
+- **Why it cost that much.** How much went on rereading the chat, storing it and answering, and how much long chats, subagents and expired caches added, whichever agent you use.
 - **Which skills you really use.** The top 10 per project and over all of them, with how often each was used and what the work with it cost.
 - **Hours, not just tokens.** How long agents worked on each project, and how long with every subagent added up.
 - **Projects, not folders.** Worktrees and new clones of a repository count as the same project.
@@ -42,7 +42,7 @@ If your agents run on another machine, copy the mod to the same folder there too
 - `Ctrl+Shift+M` opens BurnLog and collects new usage.
 - Pick this project, the open ones or all of them, and a period. Below the total, switch between projects or sessions, models, skills, and why it cost that much.
 - Click a project to open it. Everything works from the keyboard too; the keys are at the bottom of the dialog.
-- Costs are what the usage would cost at API prices, not what your subscription charges. `≈` marks BurnLog's own estimate. Codex and Antigravity record no prices, so they show `?`, or `+` in a total ([more](docs/details.md#costs)).
+- Costs are what the usage would cost at API prices, not what your subscription charges. `≈` marks BurnLog's own estimate. Models without a known price show `?`, or `+` in a total ([more](docs/details.md#costs)).
 
 To keep the history complete, open BurnLog regularly or set up [daily collection](docs/details.md#daily-collection).
 

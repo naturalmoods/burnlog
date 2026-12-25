@@ -186,7 +186,7 @@ export default class BurnLog extends View {
 
   cost(r, size) {
     return div().id("cost").text_size(size).line_height(`${size + 8}px`).font_semibold().text_color(theme().foreground)
-      .tooltip("≈ is estimated from list prices, + means that some usage has no price")
+      .tooltip("≈ is estimated from list prices, + means that some usage has no known price")
       .child(r.total.cost === "?" ? "No price" : r.total.cost + (r.total.partial ? "+" : ""));
   }
 
@@ -194,7 +194,7 @@ export default class BurnLog extends View {
     const t = theme(), { total } = r, top = r.top_skills?.[0];
     const line = (value, rest) => h_flex().gap(6).items_baseline().whitespace_nowrap()
       .child(div().min_w(0).truncate().font_medium().text_color(t.foreground).child(value)).child(div().flex_none().text_color(t.muted).child(rest));
-    const note = total.cost === "?" ? "These agents record no prices"
+    const note = total.cost === "?" ? "No price is known for these models"
       : total.partial ? `At API prices; ${total.unpriced_tokens} tokens have none`
         : "At API prices, not subscription fees";
     return v_flex().w(270).flex_none().gap(3)

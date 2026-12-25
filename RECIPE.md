@@ -1,6 +1,6 @@
 # BurnLog
 
-What each project cost, how many hours your agents worked on it, which skills they used, and why it cost that much: long chats, subagents, expired caches. One dialog over the whole history of Claude Code, Codex, Pi and Antigravity, kept after the transcripts are gone, with a monthly table for your invoice. It reads local files only: no login, no network.
+What each project cost, how many hours your agents worked on it, which skills they used, and why it cost that much: long chats, subagents, expired caches. One dialog over the whole history of Claude Code, Codex, Pi, Antigravity and OpenCode, kept after the transcripts are gone, with a monthly table for your invoice. It reads local files only: no login, no network.
 
 ![BurnLog](preview.png)
 
@@ -31,7 +31,7 @@ Below 460 px of height, the summary shrinks to one line with the name and the co
 
 - `mods/burnlog/main.js`, a `View` with `mod.json` overlay `dialog`; no props.
 - `herdr`: `focused`, `spaces`, `exec`, `appHome`, `theme`, `settings`, `checking`, `closeOverlay`.
-- It runs `python3 mods/burnlog/burnlog.py` with `collect`, `report` (JSON) or `export`. To copy, it also runs `reg query` (Windows) or `locale` for the decimal sign. That script reads `~/.claude/projects`, `~/.codex/sessions`, `~/.pi/agent/sessions` and `~/.gemini/antigravity-cli`, runs `git` and `hc ls --json`, and writes `~/.local/state/burnlog/burnlog.sqlite3`. No network.
+- It runs `python3 mods/burnlog/burnlog.py` with `collect`, `report` (JSON) or `export`. To copy, it also runs `reg query` (Windows) or `locale` for the decimal sign. That script reads `~/.claude/projects`, `~/.codex/sessions`, `~/.pi/agent/sessions`, `~/.gemini/antigravity-cli` and `~/.local/share/opencode/opencode.db`, runs `git` and `hc ls --json`, and writes `~/.local/state/burnlog/burnlog.sqlite3`. No network.
 
 ## Watch out
 
