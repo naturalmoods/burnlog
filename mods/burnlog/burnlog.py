@@ -5,8 +5,10 @@ from __future__ import annotations
 import argparse
 import csv
 import json
+import mmap
 import os
 import re
+import shlex
 import sqlite3
 import subprocess
 import sys
@@ -1387,9 +1389,11 @@ def _print_history(store: Store, period: str, project_id: str | None = None) -> 
         (row["step"], _human(row["total_tokens"]), _cost_cell(row), _bar(row["total_tokens"], most)) for row in rows])
 
 
-def _scope(period: str, projects: str | list[str] | None) -> tuple[str, list[str]]:
-    """The period, and one project, several, or (None) all usage."""
+def _scope(period: str, projects: str | list[str] | tuple[str, str] | None) -> tuple[str, list[str]]:
+    """The period, and one project, several, one session as (agent, id), or (None) all usage."""
     where, params = _where_period(period)
+    if isinstance(projects, tuple):
+        return f"{where} AND s.agent=? AND s.session_id=?", [*params, *projects]
     if projects is None:
         return where, params
     ids = [projects] if isinstance(projects, str) else projects
@@ -1427,11 +1431,11 @@ _PROMPT = """(COALESCE(u.input_tokens, 0) + CASE u.agent WHEN 'codex' THEN 0
               ELSE COALESCE(u.cache_read_tokens, 0) + COALESCE(u.cache_write_tokens, 0) END)"""
 
 
-def _expired_caches(store: Store, where: str, params: list[str]) -> tuple[int, float]:
-    """Calls that had to send the chat again after a pause: how many, and what that cost over reading it
+def _expired_caches(store: Store, where: str, params: list[str]) -> dict[int, float]:
+    """Calls (by rowid) that had to send the chat again after a pause, and what that cost over reading it
     from the cache."""
     rows = store.db.execute(
-        f"""SELECT u.agent, u.model, u.prompt - u.cache_read_tokens AS sent,
+        f"""SELECT u.id, u.agent, u.model, u.prompt - u.cache_read_tokens AS sent,
                    COALESCE(u.cost_input, 0) + COALESCE(u.cost_cache_write, 0) AS cost FROM (
               SELECT *, LAG(model) OVER thread AS last_model, LAG(timestamp) OVER thread AS last_timestamp,
                      LAG(prompt) OVER thread AS last_prompt
@@ -1447,13 +1451,13 @@ def _expired_caches(store: Store, where: str, params: list[str]) -> tuple[int, f
     paid = {(row["agent"], row["model"]): row["price"] for row in store.db.execute(
         """SELECT agent, model, SUM(cost_cache_read) / SUM(cache_read_tokens) AS price FROM usage_records
            WHERE cost_cache_read > 0 GROUP BY agent, model""")} if rows else {}
-    count, cost = 0, 0.0
+    expired = {}
     for row in rows:
         prices = _claude_prices(row["model"]) or _other_prices(row["model"])
         price = prices[2] / 1e6 if prices else paid.get((row["agent"], row["model"]))
         if price is not None and row["cost"] > row["sent"] * price:
-            count, cost = count + 1, cost + row["cost"] - row["sent"] * price
-    return count, cost
+            expired[row["id"]] = row["cost"] - row["sent"] * price
+    return expired
 
 
 def _why(store: Store, period: str, projects: str | list[str] | None = None) -> dict | None:
@@ -1472,7 +1476,8 @@ def _why(store: Store, period: str, projects: str | list[str] | None = None) -> 
             {source}""", params).fetchone()
     if (row["total"] or 0) < 0.005:
         return None
-    expired, expired_cost = _expired_caches(store, where, params)
+    pauses = _expired_caches(store, where, params)
+    expired, expired_cost = len(pauses), sum(pauses.values())
     kinds = [("Reading the chat so far from the cache", row["read"]), ("Storing the chat in the cache", row["written"]),
              ("Answers and thinking", row["output"]), ("Input outside the cache", row["input"])]
     kinds.append(("Not broken down", row["total"] - sum(cost or 0 for _name, cost in kinds)))
@@ -1685,8 +1690,112 @@ def _columns(period: str, first: str, last: str, rows: list[dict]) -> list[dict]
     return columns
 
 
-def _report(store: Store, period: str, projects: str | list[str] | None, name: str | None) -> dict:
-    """Everything the dialog shows for one project, some, or (None) all usage. Numbers come as they are shown."""
+def _last_row(path: Path, kind: str) -> dict:
+    """The last row of a type in a session file, without parsing the others."""
+    try:
+        with path.open("rb") as file, mmap.mmap(file.fileno(), 0, access=mmap.ACCESS_READ) as data:
+            at = data.rfind(b'"type":"%s"' % kind.encode())
+            if at < 0:
+                return {}
+            end = data.find(b"\n", at)
+            return json.loads(data[data.rfind(b"\n", 0, at) + 1:end if end >= 0 else len(data)])
+    except (OSError, ValueError):  # ValueError: empty, or not complete yet
+        return {}
+
+
+def _query_file(path: Path, sql: str, *params) -> sqlite3.Row | tuple | None:
+    try:
+        db = sqlite3.connect(f"{path.as_uri()}?mode=ro", uri=True, timeout=1)
+        try:
+            return db.execute(sql, params).fetchone()
+        finally:
+            db.close()
+    except sqlite3.Error:
+        return None
+
+
+_RESUME = {"claude": "claude --resume", "codex": "codex resume", "pi": "pi --session",
+           "antigravity": "agy --conversation", "opencode": "opencode --session"}
+
+
+def _session_source(store: Store, agent: str, session_id: str) -> tuple[str | None, bool]:
+    """The title the agent gave a session, read where the agent keeps it and never stored; and whether it still exists."""
+    if agent == "opencode":
+        row = _query_file(_opencode_database(), "SELECT title FROM session_v2 WHERE id=?", session_id)
+        return row and row[0] or None, row is not None
+    if agent == "antigravity":
+        row = _query_file(Path.home() / ".gemini/antigravity-cli/conversation_summaries.db",
+                          "SELECT title FROM conversation_summaries WHERE conversation_id=?", session_id)
+        return row and row[0] or None, row is not None
+    path = next((Path(path) for (path,) in store.db.execute("SELECT path FROM read_files WHERE substr(path, ?)=?",
+                 (-len(session_id) - 6, f"{session_id}.jsonl"))), None)
+    if not path or not path.exists():
+        return None, False
+    if agent == "claude":
+        title = _last_row(path, "custom-title").get("customTitle") or _last_row(path, "ai-title").get("aiTitle")
+    elif agent == "pi":
+        title = _last_row(path, "session_info").get("name")
+    else:
+        names = _read_jsonl(Path.home() / ".codex/session_index.jsonl")[0]
+        title = next((row.get("thread_name") for row in reversed(names) if row.get("id") == session_id), None)
+    return title or None, True
+
+
+def _moment(at: float, year: bool) -> str:
+    day = datetime.fromtimestamp(at)
+    return f"{_day(day.isoformat(), year)}, {day:%H:%M}"
+
+
+def _span(seconds: float) -> str:
+    minutes = round(seconds / 60)
+    return f"{minutes} min" if minutes < 60 else f"{minutes / 60:.1f} h" if minutes < 1440 else f"{minutes / 1440:.1f} days"
+
+
+def _timeline(store: Store, period: str, session: tuple[str, str]) -> tuple[list[dict], list[dict], int]:
+    """A session as stretches of work between its pauses, as columns of equally many calls, and how many that is."""
+    where, params = _scope(period, session)
+    calls = [dict(row) for row in store.db.execute(
+        f"""SELECT u.rowid AS id, (julianday(u.timestamp) - 2440587.5) * 86400 AS at, u.cost_total, u.total_tokens,
+                   {_PROMPT} AS prompt, COALESCE(u.thread, '') = '' AS main
+            FROM usage_records u JOIN sessions s ON s.agent=u.agent AND s.session_id=u.session_id
+            WHERE u.total_tokens > 0 AND u.timestamp IS NOT NULL{where} ORDER BY at, id""", params)]
+    if not calls:
+        return [], [], 0
+    expired = _expired_caches(store, where, params)
+    year = datetime.fromtimestamp(calls[0]["at"]).year != datetime.fromtimestamp(calls[-1]["at"]).year
+    priced = any(call["cost_total"] for call in calls)
+    estimated = store.db.execute(
+        f"""SELECT MAX(u.cost_provenance='estimated') FROM usage_records u
+            JOIN sessions s ON s.agent=u.agent AND s.session_id=u.session_id WHERE 1{where}""", params).fetchone()[0]
+    money = lambda cost: f"{'≈' if estimated else ''}${cost:,.2f}"
+
+    def summed(part: list[dict]) -> dict:
+        costs = [call["cost_total"] for call in part if call["cost_total"] is not None]
+        chat = next((call["prompt"] for call in reversed(part) if call["main"]), None)
+        again = sum(expired.get(call["id"], 0) for call in part)
+        return {"cost": money(sum(costs)) if costs else "?", "partial": 0 < len(costs) < len(part),
+                "tokens": _human(sum(call["total_tokens"] for call in part)),
+                "chat": _human(chat) if chat is not None else "", "expired": money(again) if again >= 0.005 else ""}
+
+    starts = [n for n, call in enumerate(calls) if not n or call["at"] - calls[n - 1]["at"] > _PAUSE]
+    stretches = []
+    for start, end in zip(starts, [*starts[1:], len(calls)]):
+        part = calls[start:end]
+        stretches.append({"name": _moment(part[0]["at"], year), "calls": str(len(part)),
+                          "pause": _span(part[0]["at"] - calls[start - 1]["at"]) if start else "",
+                          "worked": _span(part[-1]["at"] - part[0]["at"]), **summed(part)})
+    each = -(-len(calls) // 40)
+    parts = [calls[n:n + each] for n in range(0, len(calls), each)]
+    size = lambda part: sum((call["cost_total"] or 0) if priced else call["total_tokens"] for call in part)
+    most, every, columns = max(map(size, parts)), -(-len(parts) // 5), []
+    for n, part in enumerate(parts):
+        columns.append({"name": _moment(part[0]["at"], year), "size": size(part) / most,
+                        "label": _moment(part[0]["at"], False) if n % every == 0 else "", **summed(part)})
+    return stretches, columns, each
+
+
+def _report(store: Store, period: str, projects: str | list[str] | tuple[str, str] | None, name: str | None) -> dict:
+    """Everything the dialog shows for one project, some, one session, or (None) all usage. Numbers come as they are shown."""
     first, last = _dates(store, period, projects)
     total = next(iter(_grouped(store, period, "''", projects)), None)
     report = {"name": name, "project": isinstance(projects, str), "total": None}
@@ -1724,9 +1833,21 @@ def _report(store: Store, period: str, projects: str | list[str] | None, name: s
                        for row in counted[:10]],
         "why": _why(store, period, projects),
     }
-    if report["project"]:
+    if isinstance(projects, tuple):
+        agent, session_id = projects
+        title, exists = _session_source(store, agent, session_id)
+        cwd, branch = store.db.execute("SELECT cwd, branch FROM sessions WHERE agent=? AND session_id=?", projects).fetchone()
+        stretches, columns, each = _timeline(store, period, projects)
+        resume = f"{_RESUME[agent]} {shlex.quote(session_id)}"
+        report |= {"name": title or "Untitled session", "session": {
+                       "agent": agent, "branch": branch or "",
+                       "resume": (f"cd {shlex.quote(cwd)} && {resume}" if cwd else resume) if exists else ""},
+                   "stretches": stretches, "columns": columns, "by": "call" if each == 1 else f"{each} calls"}
+    elif report["project"]:
         report["sessions"] = [
-            {"name": f"{_day(row['last_used'], row['last_used'][:4] != last[:4])}, {row['last_used'][11:]}", "agent": row["agent"], "model": row["model"] or "?", "branch": row["branch"] or "",
+            {"id": f"{row['agent']}:{row['session_id']}",
+             "name": _session_source(store, row["agent"], row["session_id"])[0] or row["branch"] or "Untitled session",
+             "last_used": f"{_day(row['last_used'], row['last_used'][:4] != last[:4])}, {row['last_used'][11:]}", "agent": row["agent"], "model": row["model"] or "?", "branch": row["branch"] or "",
              "tokens": _human(row["total_tokens"]), "cost": _cost_cell({**row, "unpriced": 0}),
              "partial": bool(row["unpriced"] and row["cost_total"] is not None), "hours": f"{row['hours']:.1f}"}
             for row in _sessions(store, period, projects)]
@@ -1770,6 +1891,7 @@ def _parser() -> argparse.ArgumentParser:
     scope.add_argument("--open", action="store_true")
     scope.add_argument("--all", action="store_true")
     scope.add_argument("--project", metavar="ID")
+    scope.add_argument("--session", metavar="AGENT:ID")
     project = commands.add_parser("project")
     project.add_argument("name")
     _add_period(project)
@@ -1803,6 +1925,10 @@ def main(argv: list[str] | None = None) -> int:
                     projects, name = [p["id"] for p in _visible_projects(store, False, True)[0]], None
                 elif args.all:
                     projects = name = None
+                elif args.session:
+                    projects, name = tuple(args.session.split(":", 1)), None
+                    if not store.db.execute("SELECT 1 FROM sessions WHERE agent=? AND session_id=?", projects + ("",) * (2 - len(projects))).fetchone():
+                        raise ValueError(f"unknown session: {args.session}")
                 else:
                     projects = args.project or store.resolve_project(Path.cwd())
                     name = _project_name(store, projects)

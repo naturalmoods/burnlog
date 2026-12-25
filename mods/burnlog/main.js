@@ -24,13 +24,14 @@ export default class BurnLog extends View {
   init(_props, cx) {
     this.period = ALL_TIME;
     this.project = null; // a project opened from a list
+    this.session = null; // a session opened from a project
     this.section = 0;
     this.row = -1; // the list row picked with the arrows
     this.reports = {}; // what was already shown, by arguments
     this.report = null;
     this.error = null;
     this.status = "Collecting new usage…";
-    this.copied = false;
+    this.copied = null; // which of the two was copied last: "table" or "resume"
     this.size = null;
     this.scroll = ScrollHandle.new();
     this.handle = cx.focus_handle();
@@ -63,7 +64,7 @@ export default class BurnLog extends View {
   }
 
   wanted() {
-    return [...(this.project ? ["--project", this.project] : [SCOPES[this.scope][1]]), PERIODS[this.period][1]];
+    return [...(this.session ? ["--session", this.session] : this.project ? ["--project", this.project] : [SCOPES[this.scope][1]]), PERIODS[this.period][1]];
   }
 
   async fetch() {
@@ -94,15 +95,24 @@ export default class BurnLog extends View {
     cx.notify();
   }
 
-  // Any of scope, period and project; what isn't given stays.
+  // Any of scope, period, project and session; what isn't given stays, but a session belongs to its project.
   go(to, cx) {
     if (to.scope === 0 && !this.cwd) return;
+    if ("scope" in to || "project" in to) this.session = null;
     Object.assign(this, to);
     this.load(cx);
   }
 
+  open(id, cx) {
+    this.go(this.report.project ? { session: id } : { project: id }, cx);
+  }
+
+  up(cx) {
+    this.go(this.session ? { session: null } : { project: null }, cx);
+  }
+
   sections() {
-    return [this.report?.project ? "Sessions" : "Projects", "Models", "Skills", "Why"];
+    return [this.report?.session ? "Timeline" : this.report?.project ? "Sessions" : "Projects", "Models", "Skills", "Why"];
   }
 
   turn(section, cx) {
@@ -112,7 +122,7 @@ export default class BurnLog extends View {
   }
 
   move(step, cx) {
-    const rows = this.section === 0 && !this.loading ? this.report?.projects ?? [] : [];
+    const rows = this.section === 0 && !this.loading ? this.report?.projects ?? this.report?.sessions ?? [] : [];
     let at = this.row < 0 && step < 0 ? rows.length : this.row;
     do at += step; while (rows[at] && !rows[at].id);
     if (!rows[at]) return;
@@ -121,14 +131,24 @@ export default class BurnLog extends View {
     cx.notify();
   }
 
+  copyResume(cx) {
+    const resume = this.report?.session?.resume;
+    if (resume) this.clip(resume, "resume", cx);
+  }
+
+  clip(text, what, cx) {
+    cx.write_to_clipboard(text);
+    this.copied = what;
+    cx.timer.after(3000, (cx) => { this.copied = null; cx.notify(); });
+    cx.notify();
+  }
+
   // Tab-separated, so that pasting fills the cells of a spreadsheet.
   copy(cx) {
     cx.spawn(async (cx) => {
       try {
         const comma = await decimalComma();
-        cx.write_to_clipboard(await this.burnlog(["export", PERIODS[this.period][1], "--tabs", ...(comma ? ["--decimal-comma"] : [])]));
-        this.copied = true;
-        cx.timer.after(3000, (cx) => { this.copied = false; cx.notify(); });
+        this.clip(await this.burnlog(["export", PERIODS[this.period][1], "--tabs", ...(comma ? ["--decimal-comma"] : [])]), "table", cx);
       } catch (e) {
         this.error = `The table could not be copied: ${e.message}`;
       }
@@ -139,14 +159,15 @@ export default class BurnLog extends View {
   key(e, cx) {
     const { key } = e;
     if (key === "escape") return closeOverlay(props().overlay);
-    if (key === "backspace" && this.project) return this.go({ project: null }, cx);
+    if (key === "backspace" && (this.project || this.session)) return this.up(cx);
     if (key === "up") return this.move(-1, cx);
     if (key === "down") return this.move(1, cx);
-    if (key === "enter" && this.row >= 0) return this.go({ project: this.report.projects[this.row].id }, cx);
+    if (key === "enter" && this.row >= 0) return this.open((this.report.projects ?? this.report.sessions)[this.row].id, cx);
     if (key === "left") return this.turn(this.section - 1, cx);
     if (key === "right") return this.turn(this.section + 1, cx);
     if (key === "p") return this.go({ period: (this.period + 1) % PERIODS.length }, cx);
     if (key === "c") return this.copy(cx);
+    if (key === "r") return this.copyResume(cx);
     if (key in { 1: 0, 2: 0, 3: 0 }) return this.go({ scope: key - 1, project: null }, cx);
   }
 
@@ -169,7 +190,7 @@ export default class BurnLog extends View {
   }
 
   back() {
-    return this.link("back", "‹ Back", (_e, cx) => this.go({ project: null }, cx)).ml(-8);
+    return this.link("back", "‹ Back", (_e, cx) => this.up(cx)).ml(-8);
   }
 
   mono(el) {
@@ -179,8 +200,8 @@ export default class BurnLog extends View {
   title(r) {
     const count = r.projects?.filter((row) => row.id).length;
     return h_flex().h(22).flex_1().min_w(0).gap(4).items_center()
-      .when(Boolean(this.project), (el) => el.child(this.back()))
-      .child(div().flex_1().min_w(0).truncate().text_size(14).font_medium().text_color(theme().foreground)
+      .when(Boolean(this.project || this.session), (el) => el.child(this.back()))
+      .child(div().id("title").tooltip(r.name ?? "All of these").flex_1().min_w(0).truncate().text_size(14).font_medium().text_color(theme().foreground)
         .child(r.name ?? `${count} ${count === 1 ? "project" : "projects"}`));
   }
 
@@ -204,22 +225,23 @@ export default class BurnLog extends View {
       .child(div().h(6))
       .child(line(`${total.hours} hours`, total.agent_hours === total.hours ? "of agent work" : `${total.agent_hours} over all agents`))
       .child(line(`${total.tokens} tokens`, total.cache === "?" ? "" : `${total.cached} of them cached`))
-      .when(Boolean(top), (el) => el.child(line(top.name, `top skill, ${top.uses} ${top.uses === "1" ? "use" : "uses"}`)));
+      .when(Boolean(r.session), (el) => el.child(line(r.session.agent, r.session.branch && `on ${r.session.branch}`)))
+      .when(Boolean(top) && !r.session, (el) => el.child(line(top.name, `top skill, ${top.uses} ${top.uses === "1" ? "use" : "uses"}`)));
   }
 
   chart(r) {
     const t = theme();
     const peak = r.columns.findIndex((c) => c.size === 1);
     return v_flex().flex_1().min_w(0).gap(4)
-      .child(div().text_size(11).text_color(t.muted).child(`${r.measure} by ${r.by}, ${r.dates}`))
+      .child(div().text_size(11).text_color(t.muted).child(`${r.measure} by ${r.by}, ${r.dates}${r.columns.some((c) => c.expired) ? "; red: the cache had expired" : ""}`))
       .child(div().h(14))
       .child(h_flex().h(CHART).items_end().border_b_1().border_color(t.border).children(r.columns.map((c, i) =>
         v_flex().id(`column-${i}`).relative().flex_1().min_w(0).h_full().justify_end().items_center().rounded_t(3)
-          .tooltip(c.cost ? `${c.name}: ${c.cost}, ${c.tokens} tokens` : `${c.name}: no usage`)
+          .tooltip(c.cost ? `${c.name}: ${c.cost}, ${c.tokens} tokens${c.chat ? `, chat of ${c.chat}` : ""}${c.expired ? `, ${c.expired} for an expired cache` : ""}` : `${c.name}: no usage`)
           .hover((s) => s.bg(t.hover))
           .when(i === peak, (el) => el.child(h_flex().absolute().top(-17).left(-40).right(-40).justify_center()
             .text_size(11).text_color(t.muted).whitespace_nowrap().child(r.measure === "Cost" ? c.cost : c.tokens)))
-          .when(c.size > 0, (el) => el.child(div().w("70%").max_w(24).h(Math.max(2, c.size * CHART)).rounded_t(3).bg(t.accent))))))
+          .when(c.size > 0, (el) => el.child(div().w("70%").max_w(24).h(Math.max(2, c.size * CHART)).rounded_t(3).bg(c.expired ? t.blocked : t.accent))))))
       .child(h_flex().h(14).children(r.columns.map((c) =>
         h_flex().flex_1().min_w(0).justify_center().whitespace_nowrap().text_size(11).text_color(t.muted).child(c.label))));
   }
@@ -240,7 +262,7 @@ export default class BurnLog extends View {
       h_flex().id(`${id}-${i}`).h(28).flex_none().px(8).gap(12).items_center().rounded(6).text_color(t.foreground)
         .when(Boolean(row.id), (el) => el.cursor_pointer().bg(i === this.row ? t.selected : t.popover)
           .hover((s) => s.bg(i === this.row ? t.selected : t.hover))
-          .on_click((_e, cx) => this.go({ project: row.id }, cx)))
+          .on_click((_e, cx) => this.open(row.id, cx)))
         .children(columns.map(([, width, show, kind]) => {
           if (kind === "bar") return this.bar(row.share, most || 1, width);
           const el = cell(width, kind).child(show(row) || " ");
@@ -266,10 +288,17 @@ export default class BurnLog extends View {
         ["Input", 60, (row) => row.input, "number"], ["Output", 60, (row) => row.output, "number"], ["Cache", 60, (row) => row.cache, "number"],
       ], r.models);
     }
+    if (this.section === 0 && r.session) {
+      return this.table("timeline", [
+        ["Worked from", 130, (row) => row.name], ["After a pause of", 100, (row) => row.pause, "number"], ["For", 60, (row) => row.worked, "number"],
+        ["Calls", 48, (row) => row.calls, "number"], ["Chat size", 80, (row) => row.chat, "number"], ["", 0, () => ""],
+        ["Expired cache", 92, (row) => row.expired, "number"], cost, tokens,
+      ], r.stretches, 1);
+    }
     if (this.section === 0 && r.project) {
       return this.table("sessions", [
-        ["Costliest sessions", 130, (row) => row.name], ["Agent", 86, (row) => row.agent], ["Model", 150, (row) => row.model],
-        ["Branch", 0, (row) => row.branch], cost, hours, tokens,
+        ["Costliest sessions", 0, (row) => row.name], ["Last used", 104, (row) => row.last_used], ["Agent", 76, (row) => row.agent],
+        ["Model", 120, (row) => row.model], cost, hours, tokens, ["", 8, () => "›"],
       ], r.sessions);
     }
     if (this.section === 0) {
@@ -306,7 +335,7 @@ export default class BurnLog extends View {
     return v_flex().flex_1().items_center().justify_center().gap(8)
       .child(div().text_color(t.muted).child(`${r.name ? `${r.name} has no` : "No"} usage ${words}.`))
       .when(this.period !== ALL_TIME || this.scope !== 2, (el) => el.child(this.link("instead", label, (_e, cx) => this.go(to, cx))))
-      .when(Boolean(this.project), (el) => el.child(this.back()));
+      .when(Boolean(this.project || this.session), (el) => el.child(this.back()));
   }
 
   content(r) {
@@ -329,8 +358,8 @@ export default class BurnLog extends View {
 
   hints() {
     const t = theme();
-    const opens = this.section === 0 && this.report?.projects;
-    const keys = [["← →", "views"], ...(opens ? [["↑ ↓ Enter", "open"]] : []), ...(this.project ? [["Backspace", "back"]] : []),
+    const opens = this.section === 0 && !this.report?.session;
+    const keys = [["← →", "views"], ...(opens ? [["↑ ↓ Enter", "open"]] : []), ...(this.project || this.session ? [["Backspace", "back"]] : []),
       ["P", "period"], ["1 2 3", "projects"], ["Esc", "close"]];
     return keys.map(([key, does]) => h_flex().gap(5).flex_none().whitespace_nowrap()
       .child(div().text_color(t.muted).child(key)).child(div().text_color(t.dim).child(does)));
@@ -359,6 +388,8 @@ export default class BurnLog extends View {
       .child(h_flex().flex_none().items_center().gap(14).px(8).text_size(11).children(this.hints())
         .child(div().flex_1())
         .child(div().whitespace_nowrap().text_color(t.dim).child(this.machine ? `${this.machine}: ${this.status}` : this.status))
-        .child(this.link("copy", this.copied ? "Copied, paste it into a spreadsheet" : "Copy monthly table (C)", (_e, cx) => this.copy(cx))));
+        .when(Boolean(this.report?.session?.resume), (el) => el.child(this.link("resume",
+          this.copied === "resume" ? "Copied, paste it into a terminal" : "Copy resume command (R)", (_e, cx) => this.copyResume(cx))))
+        .child(this.link("copy", this.copied === "table" ? "Copied, paste it into a spreadsheet" : "Copy monthly table (C)", (_e, cx) => this.copy(cx))));
   }
 }

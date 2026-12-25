@@ -50,17 +50,28 @@ The buttons at the top left pick whose usage you see: the project of the termina
 
 ![The costliest sessions of a project](sessions.png)
 
-The columns show the cost per month, day or hour, or the tokens when nothing has a price; point at one for its exact numbers. Projects and models are sorted by cost. In a project, Sessions lists the ten costliest by the time they were last used.
+The columns show the cost per month, day or hour, or the tokens when nothing has a price; point at one for its exact numbers. Projects and models are sorted by cost. In a project, Sessions lists the ten costliest; [open one](#a-session) to see its timeline.
 
 | Key | |
 | --- | --- |
 | `Left`, `Right` | switch between projects or sessions, models, skills and why |
-| `Up`, `Down`, `Enter` | pick and open a project |
+| `Up`, `Down`, `Enter` | pick and open a project or a session |
 | `Backspace` | back to the list |
 | `1`, `2`, `3` | this project, open projects, all projects |
 | `P` | next period |
 | `C` | copy the [monthly table](#monthly-table) |
+| `R` | in a session, copy the command that continues it |
 | `Esc` | close |
+
+## A session
+
+The columns split the session's calls, in order, into at most 40 equal parts, so an expensive part stands out however long the pauses were. A red one has a call that found its cache expired.
+
+The Timeline lists the stretches of work between pauses of more than 5 minutes: how long the pause before was, how long the agents then worked, how large the chat was at the end, and how much of the cost was [the cache having expired](#why-it-costs-that-much). A single step longer than 5 minutes, such as a long test run, looks like a pause too. Models, Skills and Why are those of the session.
+
+All of it, like the rest, covers the chosen period; pick All time for the whole session.
+
+The title is the one the agent gave the session, or you did. BurnLog reads it from the agent's own files each time and doesn't store it, so a session whose transcript is gone is an "Untitled session" and has no command to continue it. In the list such a session shows its branch, if it had one.
 
 ## Reading the numbers
 
@@ -152,7 +163,7 @@ BurnLog reads the local session files of Codex, Claude Code, Pi and Antigravity,
 - token counts, and recorded or estimated costs
 - what identifies the repository, local checkout paths, and the paths of the session files it has read
 
-It does **not** store prompts, responses, tool output, credentials or raw transcript lines. It doesn't change the session files, contact GitHub, send telemetry, or use the network while collecting.
+It does **not** store prompts, responses, session titles, tool output, credentials or raw transcript lines. It doesn't change the session files, contact GitHub, send telemetry, or use the network while collecting.
 
 ## Coming from herdr-burnlog
 
