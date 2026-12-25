@@ -2,7 +2,7 @@
 
 **What did this project cost, how many hours went into it, and why so much?** BurnLog answers that for Claude Code, Codex, Pi, Antigravity and OpenCode, in a dialog in the [Herdr app](https://github.com/herdrdev/herdr-app).
 
-![$354.79. Here’s why: what a project cost, how long agents worked on it, and what drove it up](preview.png)
+![An itemized bill for your agents: what drove the cost, every session opened, hours you can bill, and a history that stays on your machine](preview.png)
 
 ## What makes it different
 
