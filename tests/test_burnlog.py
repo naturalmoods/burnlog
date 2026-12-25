@@ -481,9 +481,36 @@ class BurnLogTests(unittest.TestCase):
         self.assertEqual(["claude-opus-5-6", "m"], [m["name"] for m in everything["models"]])
         project = json.loads(self.report("report", "--project", everything["projects"][0]["id"]))
         self.assertEqual("repo", project["name"])
-        self.assertEqual([("1 Oct, 00:00", "≈$8.00")], [(s["name"], s["cost"]) for s in project["sessions"]])
+        self.assertEqual([("feature/x", "1 Oct, 00:00", "≈$8.00")], [(s["name"], s["last_used"], s["cost"]) for s in project["sessions"]])
         self.assertEqual(project, json.loads(self.report("report", "--current")))
         self.assertIsNone(json.loads(self.report("report", "--all", "--daily"))["total"])
+
+    def test_a_session_opens_as_a_timeline_with_its_title(self):
+        self.repo = self.root / "my repo"
+        init_repo(self.repo)
+        # Two calls, 70 minutes until the cache has expired, one more, and a subagent that works on without a pause.
+        main = self.claude_session("chat", [(0, 0, 200000), (4, 200000, 0), (74, 0, 200000)])
+        agent = self.claude_session("agent", [(78, 0, 50000)], agentId="a1")
+        with main.open("a") as file:
+            file.write('{"type":"ai-title","aiTitle":"Old","sessionId":"chat"}\n{"type":"ai-title","aiTitle":"Fix the door","sessionId":"chat"}\n')
+        with Store(self.root / "xdg/burnlog/burnlog.sqlite3") as store:
+            collect_claude(store, [main, agent])
+            self.assertNotIn("Fix the door", "\n".join(store.db.iterdump()))
+        report = json.loads(self.report("report", "--session", "claude:chat"))
+        self.assertEqual(("Fix the door", False), (report["name"], report["project"]))
+        self.assertEqual({"agent": "claude", "branch": "feature/x",
+                          "resume": f"cd '{self.repo.resolve()}' && claude --resume chat"}, report["session"])
+        self.assertEqual([("1 Oct, 00:00", "", "4 min", "2", "200.0k", "≈$1.64", ""),
+                          ("1 Oct, 01:14", "1.2 h", "4 min", "2", "200.0k", "≈$2.00", "≈$1.56")],
+                         [tuple(s[k] for k in ("name", "pause", "worked", "calls", "chat", "cost", "expired")) for s in report["stretches"]])
+        self.assertEqual(("call", 4, 1), (report["by"], len(report["columns"]), max(c["size"] for c in report["columns"])))
+        listed = json.loads(self.report("report", "--current"))["sessions"][0]
+        self.assertEqual(("claude:chat", "Fix the door"), (listed["id"], listed["name"]))
+        main.unlink()  # Claude Code deletes it after a month
+        report = json.loads(self.report("report", "--session", "claude:chat"))
+        self.assertEqual(("Untitled session", "", 2), (report["name"], report["session"]["resume"], len(report["stretches"])))
+        with self.assertRaises(subprocess.CalledProcessError):
+            self.report("report", "--session", "nothing")
 
     def test_skills_count_uses_and_the_cost_of_their_work(self):
         self.repo = self.root / "repo"
