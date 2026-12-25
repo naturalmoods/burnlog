@@ -6,7 +6,7 @@
 - The Herdr app with herdr-core 0.1.18 or newer; older cores report the folder a terminal started in, so "Open projects" can be off
 - The agents run on Linux or macOS. The app itself may run elsewhere, Windows included, with those machines added to it over SSH
 
-Tested on Linux with Herdr 0.1.21 and herdr-core 0.1.23, and from the Windows app 0.1.21 with agents on a Linux machine. Verified source formats are Codex CLI 0.153.4–0.157.1, Claude Code 2.1.220–2.1.282, Pi session format 3, and the Antigravity CLI transcripts of December 2026.
+Tested on Linux with Herdr 0.1.21 and herdr-core 0.1.23, and from the Windows app 0.1.21 with agents on a Linux machine. Verified source formats are Codex CLI 0.153.4–0.157.1, Claude Code 2.1.220–2.1.282, Pi session format 3, the Antigravity CLI transcripts of December 2026, and the OpenCode 2.6.7 database. OpenCode 1 keeps its sessions in another format, which BurnLog doesn't read; OpenCode 2 converts them.
 
 ## Agents on another machine
 
@@ -65,9 +65,9 @@ The columns show the cost per month, day or hour, or the tokens when nothing has
 ## Reading the numbers
 
 - A `?` means the source didn't record that value.
-- TOTAL is the total the source recorded; for Claude Code and Antigravity, which record none, it is input, output and cache added up.
+- TOTAL is the total the source recorded; for Claude Code, Antigravity and OpenCode, which record none, it is input, output and cache added up.
 - The columns don't always add up to TOTAL, because sources count cached input differently.
-- A forked Pi session or a resumed Claude Code session starts with a copy of the earlier messages. Those calls count once, for the session that made them.
+- A forked Pi or OpenCode session or a resumed Claude Code session starts with a copy of the earlier messages. Those calls count once, for the session that made them.
 
 ## Costs
 
@@ -77,20 +77,23 @@ Costs are API prices. A subscription is billed differently.
 | --- | --- |
 | Pi | recorded by Pi for each call |
 | Claude Code | `≈`, estimated from Anthropic's list prices of 2026-12-22 |
-| Codex, Antigravity | `?`, no price in their files |
+| Codex, Antigravity | `≈`, estimated from the list prices on [models.dev](https://models.dev) of 2026-12-25 |
+| OpenCode | recorded by OpenCode; `≈` from the same list prices where it recorded none |
+
+Models that aren't in these lists show `?`. OpenCode also records $0 for a model without a price, for a free one and for some subscriptions; BurnLog shows the list price then, or `?`.
 
 A `+` after a cost means that some of the usage has no price, so the real figure is higher.
 
-The Claude estimate covers cache reads and writes, web searches, long Haiku 5.5 prompts and fast mode. Usage collected by an older BurnLog whose transcript is gone is priced as if every cache write were a 5-minute one, so it can be a little low. Claude Code also makes a few calls that it doesn't write to the transcript; its own session cost includes them, BurnLog's doesn't. The prices are in `CLAUDE_PRICES` in `burnlog.py`; a model that isn't there shows `?`.
+The Claude estimate covers cache reads and writes, web searches, long Haiku 5.5 prompts and fast mode. Usage collected by an older BurnLog whose transcript is gone is priced as if every cache write were a 5-minute one, so it can be a little low. Claude Code also makes a few calls that it doesn't write to the transcript; its own session cost includes them, BurnLog's doesn't. The prices are in `CLAUDE_PRICES` and `OTHER_PRICES` in `burnlog.py`. OpenAI's higher prices for prompts over 272k tokens are included.
 
 ## Hours
 
 - **HOURS**, **Hours**: how long agents worked on the project. When several work at once, the time counts once.
-- **AGENT HOURS**, **All agents**: the time of every agent and Claude Code subagent added up. More than HOURS means they worked in parallel.
+- **AGENT HOURS**, **All agents**: the time of every agent and subagent added up. More than HOURS means they worked in parallel.
 
 This is the agents' time, not yours, and an estimate: the time between two calls counts if it is at most 5 minutes. A longer break doesn't count, and neither does a single step that takes longer, such as a long test run. For Claude Code the result is close to the turn times it records itself.
 
-Subagents count separately only from sessions whose transcript still existed when this was first collected.
+Subagents of one session count separately only if its transcript still existed when this was first collected.
 
 ## Why it costs that much
 
@@ -98,13 +101,20 @@ The Why view, also part of every project's page, splits the known costs in two w
 
 **Spent on** adds up to the whole cost. An agent sends the whole chat with every request; most of it is read from the provider's cache at a low price, and whatever is new is stored there at a higher one.
 
-**Of that** picks out three causes. They overlap, so they don't add up:
+**Of that** picks out three causes, for every agent. They overlap, so they don't add up:
 
-- Requests with more than 100k tokens: the work done in long chats.
-- Claude Code subagents.
-- Claude Code cache expired in a pause: the chat was continued after its cache had expired (an hour on a subscription, 5 minutes otherwise), so all of it had to be stored again. The amount is what that cost over reading it from the cache.
+- Rereading chats beyond 100k tokens: what reading the part of a chat over its first 100k tokens from the cache cost. Shorter chats would have saved up to this much.
+- Subagents: their whole cost.
+- Cache expired in a pause: the chat was continued after its cache had expired, so most of it had to be sent or stored again. The amount is what that cost over reading it from the cache. A pause is longer than 5 minutes, or than an hour where the agent recorded a one-hour cache.
 
-Subagents and pauses are known only for sessions whose transcript still existed when a BurnLog with this view first collected them; the report says from when.
+| Agent | A subagent is |
+| --- | --- |
+| Claude Code, Codex, Antigravity, OpenCode | what the agent itself records as one |
+| Pi | a session that an extension started from another one, without copying its messages as a fork does |
+
+A cause needs prices by kind of token, so usage of which only the total is known is left out of the first and the third.
+
+Subagents and pauses are known only for sessions whose transcript still existed when a BurnLog with this view first collected them. When some of the cost is from older sessions, the view says how much is known, and the shares of these two are of that part.
 
 ## Skills
 
@@ -116,6 +126,7 @@ The Skills view, also part of a project's page on the command line, lists how of
 | Pi | Pi reads its `SKILL.md`, or you type `/skill:name` |
 | Codex | Codex prints its `SKILL.md` in a shell |
 | Antigravity | it reads the `SKILL.md` |
+| OpenCode | it loads the skill, or you name it in a message |
 
 The top skill in the dialog's summary is the one used most often. With more than ten skills, the view starts with the ten used most, and their share is that of all uses. The full list is sorted by cost, and its share is that of the whole cost.
 
@@ -135,7 +146,7 @@ It writes CSV with commas and decimal points. `--decimal-comma` writes `12,34` a
 
 History is stored in `$XDG_STATE_HOME/burnlog/burnlog.sqlite3` (normally `~/.local/state/burnlog/burnlog.sqlite3`) and kept until you delete it. Collecting again updates records instead of duplicating them. Usage whose folder is missing or unknown isn't assigned to a project.
 
-BurnLog reads the local session files of Codex, Claude Code, Pi and Antigravity, and Antigravity's list of conversations for their folders. It stores:
+BurnLog reads the local session files of Codex, Claude Code, Pi and Antigravity, the database of OpenCode, and Antigravity's list of conversations for their folders. It stores:
 
 - session and record IDs, timestamps, agent, model and skill names, branch names, source versions
 - token counts, and recorded or estimated costs

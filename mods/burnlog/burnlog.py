@@ -482,7 +482,7 @@ class Store:
         return [dict(row) for row in self.db.execute(
             """SELECT evidence_id, provider, model, timestamp, input_tokens, output_tokens,
                       cache_read_tokens, cache_write_tokens, total_tokens, cost_input,
-                      cost_output, cost_cache_read, cost_cache_write, cost_total, cost_provenance
+                      cost_output, cost_cache_read, cost_cache_write, cost_total, cost_provenance, thread, skill
                FROM usage_records WHERE agent=? AND session_id=? ORDER BY timestamp, evidence_id""",
             (agent, session_id),
         )]
@@ -524,7 +524,7 @@ def _read_jsonl(path: Path) -> tuple[list[dict], int]:
 
 
 # Raise it when a collector starts reading something new, so every file is read once more.
-_READER = 3
+_READER = 4
 
 
 def _unread(store: Store, path: Path) -> str | None:
@@ -538,7 +538,7 @@ def _unread(store: Store, path: Path) -> str | None:
     return None if known else stamp
 
 
-def _mark_read(store: Store, path: Path, stamp: str, project: str | None) -> None:
+def _mark_read(store: Store, path: Path | str, stamp: str, project: str | None) -> None:
     if project is None:  # its folder may turn up later
         return
     with store.db:
@@ -600,6 +600,20 @@ CLAUDE_PRICES = {
 }
 
 
+# The same for the models that Codex, Antigravity and OpenCode use, from https://models.dev, 2026-12-25.
+# A cache write is 1.25 x input.
+OTHER_PRICES = {
+    "gpt-6.3-astra": (8, 40, 0.40), "gpt-6.2-astra": (8, 40, 0.40), "gpt-6-astra": (10, 50, 1),
+    "gpt-6.2-sol": (2, 10, 0.10), "gpt-6.1-sol": (2, 10, 0.10), "gpt-6-sol": (2, 10, 0.20),
+    "gpt-6.1-terra": (1, 5, 0.05), "gpt-6-luna": (0.10, 0.50, 0.01),
+    "gpt-5.6": (5, 30, 0.50), "gpt-5.6-sol": (5, 30, 0.50), "gpt-5.6-terra": (2, 12, 0.20),
+    "gpt-5.6-luna": (0.20, 1.20, 0.02), "gpt-5.5": (5, 30, 0.50), "gpt-5.4": (2.50, 15, 0.25),
+    "gpt-5.4-mini": (0.75, 4.50, 0.075), "gpt-5.4-nano": (0.20, 1.25, 0.02),
+    "gemini-4-carbon": (4, 20, 0.20), "gemini-4-argon": (4, 20, 0.20), "gemini-4-neon": (3, 15, 0.15),
+    "gemini-4-hydrogen": (1.50, 7.50, 0.075), "gemini-helium": (1.50, 7.50, 0.075),
+}
+
+
 def _claude_prices(model: str | None) -> tuple | None:
     return CLAUDE_PRICES.get(re.sub(r"(-\d{8})?(\[1m\])?$", "", model or ""))
 
@@ -632,14 +646,38 @@ def _hour_writes(raw: dict) -> int | None:
     return (raw.get("cache_creation") or {}).get("ephemeral_1h_input_tokens")
 
 
-def _price_stored_claude(store: Store) -> None:
+def _other_prices(model: str | None) -> tuple | None:
+    """Antigravity adds the effort to the name of the model."""
+    return OTHER_PRICES.get(re.sub(r"-(minimal|low|medium|high|xhigh|max)$", "", model or ""))
+
+
+def _list_cost(agent: str, model, input_tokens, output_tokens, cache_read, cache_write) -> dict | None:
+    """API list price of one call of any agent, by kind of token."""
+    model = (model or "").rsplit("/", 1)[-1]  # OpenCode keeps the vendor that some providers put in front
+    if _claude_prices(model):
+        return _claude_cost(model, input_tokens, output_tokens, cache_read, cache_write)
+    prices = _other_prices(model)
+    if not prices or None in (input_tokens, output_tokens, cache_read):
+        return None
+    cache_write = cache_write or 0
+    if agent == "codex":  # its input includes the cached part
+        input_tokens = max(0, input_tokens - cache_read - cache_write)
+    base, output, read = (price * 1e-6 for price in prices)
+    if model.startswith("gpt-") and input_tokens + cache_read + cache_write > 272_000:
+        base, output, read = base * 2, output * 1.5, read * 2
+    cost = {"input": input_tokens * base, "output": output_tokens * output,
+            "cacheRead": cache_read * read, "cacheWrite": cache_write * base * 1.25}
+    return cost | {"total": sum(cost.values())}
+
+
+def _price_stored(store: Store, agent: str) -> None:
     """Price usage stored before BurnLog knew prices or their parts, whose transcript may be gone."""
     rows = store.db.execute(
         """SELECT rowid, cost_total, model, input_tokens, output_tokens, cache_read_tokens, cache_write_tokens
-           FROM usage_records WHERE agent='claude' AND cost_input IS NULL""").fetchall()
+           FROM usage_records WHERE agent=? AND cost_input IS NULL""", (agent,)).fetchall()
     costs = []
     for rowid, total, *call in rows:
-        if cost := _claude_cost(*call):
+        if cost := _list_cost(agent, *call):
             if total is not None:  # priced from its transcript, with the exact cache writes
                 cost |= {"total": total, "cacheWrite": total - cost["input"] - cost["output"] - cost["cacheRead"]}
             costs.append((cost["input"], cost["output"], cost["cacheRead"], cost["cacheWrite"], cost["total"], rowid))
@@ -716,6 +754,7 @@ def collect_codex(store: Store, paths=None) -> dict:
         meta = next((r.get("payload") or {} for r in rows if r.get("type") == "session_meta"), None)
         if not meta or not (session_id := meta.get("session_id") or meta.get("id")):
             continue
+        thread = str(meta["id"]) if meta.get("id") not in (None, session_id) else ""  # a subagent names its root session
         contexts = {}
         events = []
         for row in rows:
@@ -740,14 +779,16 @@ def collect_codex(store: Store, paths=None) -> dict:
                 continue
             raw = payload.get("usage") or {}
             context = contexts.get(payload.get("turn_id"), {})
+            cost = _list_cost("codex", context.get("model"), raw.get("input_tokens"), raw.get("output_tokens"),
+                              raw.get("cached_input_tokens"), raw.get("cache_write_input_tokens"))
             usage.append(_usage(
                 f"response:{evidence}", meta.get("model_provider"), context.get("model"),
                 row.get("timestamp"), input_tokens=raw.get("input_tokens"),
                 output_tokens=raw.get("output_tokens"),
                 cache_read_tokens=raw.get("cached_input_tokens"),
                 cache_write_tokens=raw.get("cache_write_input_tokens"),
-                total_tokens=raw.get("total_tokens"),
-            ) | {"skill": at_work[id(row)]})
+                total_tokens=raw.get("total_tokens"), cost=cost,
+            ) | {"cost_provenance": "estimated" if cost else "unavailable", "thread": thread, "skill": at_work[id(row)]})
         project, cwd = _source_project(store, meta.get("cwd"))
         result["unattributed"] += project is None
         result["usage_changed"] += store.save_session(
@@ -757,6 +798,7 @@ def collect_codex(store: Store, paths=None) -> dict:
         )
         result["sessions"] += 1
         _mark_read(store, path, stamp, project)
+    _price_stored(store, "codex")
     return result
 
 
@@ -839,7 +881,7 @@ def collect_claude(store: Store, paths=None) -> dict:
         _mark_read(store, path, stamp, project)
     if result["sessions"]:
         _delete_copies(store, "claude")
-    _price_stored_claude(store)
+    _price_stored(store, "claude")
     return result
 
 
@@ -875,6 +917,10 @@ def collect_pi(store: Store, paths=None) -> dict:
         header = next((r for r in rows if r.get("type") == "session"), None)
         if not header or not (session_id := header.get("id")):
             continue
+        # Subagents of extensions: in a folder of their parent, or naming it without the copied messages of a fork.
+        subagent = path.parent.name.startswith("run-") or header.get("parentSession") and not any(
+            (row.get("timestamp") or "~") < (header.get("timestamp") or "") for row in rows)
+        thread = str(session_id) if subagent else ""
         paths = {}
         skill_uses, at_work = _follow_skills(
             rows, lambda row: (row.get("message") or {}).get("role") == "user", lambda row: _pi_skills(row, paths))
@@ -897,7 +943,7 @@ def collect_pi(store: Store, paths=None) -> dict:
                     input_tokens=raw.get("input"), output_tokens=raw.get("output"),
                     cache_read_tokens=raw.get("cacheRead"), cache_write_tokens=raw.get("cacheWrite"),
                     total_tokens=raw.get("totalTokens"), cost=raw.get("cost"),
-                ) | {"skill": at_work[id(row)]})
+                ) | {"thread": thread, "cache_write_1h_tokens": raw.get("cacheWrite1h"), "skill": at_work[id(row)]})
             elif row.get("type") == "compaction" and row.get("id"):
                 # Pi records compaction as a separate paid model call, not an assistant duplicate.
                 raw = row.get("usage") or {}
@@ -906,7 +952,7 @@ def collect_pi(store: Store, paths=None) -> dict:
                     input_tokens=raw.get("input"), output_tokens=raw.get("output"),
                     cache_read_tokens=raw.get("cacheRead"), cache_write_tokens=raw.get("cacheWrite"),
                     total_tokens=raw.get("totalTokens"), cost=raw.get("cost"),
-                ) | {"skill": at_work[id(row)]})
+                ) | {"thread": thread, "cache_write_1h_tokens": raw.get("cacheWrite1h"), "skill": at_work[id(row)]})
         project, cwd = _source_project(store, header.get("cwd"))
         result["unattributed"] += project is None
         result["usage_changed"] += store.save_session(
@@ -922,18 +968,25 @@ def collect_pi(store: Store, paths=None) -> dict:
     return result
 
 
-def _antigravity_folder(root: Path, conversation: str) -> str | None:
+def _antigravity_summary(root: Path, conversation: str) -> tuple[str | None, str | None]:
+    """The conversation's folder, and its thread: its own id for a subagent, None when that isn't known."""
     try:
         db = sqlite3.connect(f"{(root / 'conversation_summaries.db').as_uri()}?mode=ro", uri=True, timeout=1)
+        db.row_factory = sqlite3.Row
         try:
-            row = db.execute("SELECT workspace_uris FROM conversation_summaries WHERE conversation_id=?",
-                             (conversation,)).fetchone()
+            row = db.execute("SELECT * FROM conversation_summaries WHERE conversation_id=?", (conversation,)).fetchone()
         finally:
             db.close()
-        uri = urlsplit(json.loads(row[0])[0])
-    except (sqlite3.Error, ValueError, TypeError, IndexError, AttributeError):
-        return None  # the project is filled in by a later collection
-    return unquote(uri.path) if uri.scheme == "file" else None
+    except sqlite3.Error:
+        row = None
+    if row is None:
+        return None, None  # filled in by a later collection
+    thread = conversation if "parent_conversation_id" in row.keys() and row["parent_conversation_id"] else ""
+    try:
+        uri = urlsplit(json.loads(row["workspace_uris"])[0])
+    except (ValueError, TypeError, IndexError, AttributeError):
+        return None, thread
+    return unquote(uri.path) if uri.scheme == "file" else None, thread
 
 
 def collect_antigravity(store: Store, paths=None) -> dict:
@@ -957,17 +1010,20 @@ def collect_antigravity(store: Store, paths=None) -> dict:
             lambda row: [] if id(row) in failed else [
                 (f"{conversation}:{row.get('step_index')}", name) for call in row.get("tool_calls") or []
                 if call.get("name") == "read_file" for name in _skill_files((call.get("args") or {}).get("Path"))])
+        folder, thread = _antigravity_summary(path.parents[4], conversation)
         for row in steps:
             tokens = row.get("input_tokens"), row.get("output_tokens"), row.get("cache_read_tokens")
             evidence, model = f"step:{row['step_index']}", row.get("model")
             # input_tokens excludes the cached part, so the three add up.
-            usage.append(_usage(evidence, "google", model, row.get("created_at"), input_tokens=tokens[0],
-                                output_tokens=tokens[1], cache_read_tokens=tokens[2], total_tokens=_sum_known(*tokens))
-                         | {"skill": at_work[id(row)]})
+            cost = _list_cost("antigravity", model, *tokens, None)
+            usage.append(_usage(evidence, "google", model, row.get("created_at"), input_tokens=tokens[0], output_tokens=tokens[1],
+                                cache_read_tokens=tokens[2], total_tokens=_sum_known(*tokens), cost=cost)
+                         | {"cost_provenance": "estimated" if cost else "unavailable", "thread": thread,
+                            "skill": at_work[id(row)]})
             if model and model != previous_model:
                 events.append({"evidence_id": evidence, "model": model, "timestamp": row.get("created_at")})
                 previous_model = model
-        project, cwd = _source_project(store, _antigravity_folder(path.parents[4], conversation))
+        project, cwd = _source_project(store, folder)
         result["unattributed"] += project is None
         times = [r.get("created_at") or "" for r in steps]
         result["usage_changed"] += store.save_session(
@@ -975,13 +1031,126 @@ def collect_antigravity(store: Store, paths=None) -> dict:
             skill_uses=skill_uses)
         result["sessions"] += 1
         _mark_read(store, path, stamp, project)
+    _price_stored(store, "antigravity")
     return result
+
+
+def _opencode_database() -> Path:
+    data = Path(os.environ.get("XDG_DATA_HOME") or Path.home() / ".local/share").expanduser() / "opencode"
+    return data / (os.environ.get("OPENCODE_DB") or "opencode.db")
+
+
+def _iso(milliseconds: int) -> str:
+    return datetime.fromtimestamp(milliseconds / 1000, timezone.utc).isoformat(timespec="milliseconds").replace("+00:00", "Z")
+
+
+def _opencode_cost(recorded, *call) -> tuple[dict | None, str]:
+    """OpenCode records only a total, and 0 when it knows no price or a subscription pays. List prices
+    split the total into kinds of tokens, or stand in for a missing one."""
+    listed = _list_cost("opencode", *call)
+    if not recorded:
+        return listed, "estimated" if listed else "unavailable"
+    if listed and listed["total"]:
+        return {kind: cost * recorded / listed["total"] for kind, cost in listed.items()} | {"total": recorded}, "recorded"
+    return {"total": recorded}, "recorded"
+
+
+def collect_opencode(store: Store, paths=None) -> dict:
+    """Collect the locally verified OpenCode 2.6.7 database. A subagent's session counts to the one that started it."""
+    result = {"files": 0, "sessions": 0, "usage_changed": 0, "incomplete": 0, "unattributed": 0}
+    if isinstance(paths, (str, os.PathLike)):
+        paths = [paths]
+    for path in [_opencode_database()] if paths is None else [Path(value).expanduser() for value in paths]:
+        if not path.is_file():
+            continue
+        result["files"] += 1
+        db = None
+        try:
+            db = sqlite3.connect(f"{path.resolve().as_uri()}?mode=ro", uri=True, timeout=5)
+            db.row_factory = sqlite3.Row
+            _collect_opencode_sessions(store, path.resolve(), db, result)
+        except sqlite3.Error:  # an OpenCode 1 database, or one in use; the next collection tries again
+            result["incomplete"] += 1
+        finally:
+            if db:
+                db.close()
+    return result
+
+
+def _collect_opencode_sessions(store: Store, path: Path, db: sqlite3.Connection, result: dict) -> None:
+    sessions = {row["id"]: row for row in db.execute(
+        "SELECT id, parent_id, fork_session_id, directory, version, time_created FROM session_v2")}
+    # Newer versions keep what a message contains in a table of its own.
+    split = db.execute("SELECT 1 FROM sqlite_master WHERE name='session_part'").fetchone()
+    loaded_skill = """json_extract({0}, '$.type')='tool' AND json_extract({0}, '$.name')='skill'
+        AND json_extract({0}, '$.state.status')='completed'"""
+    skill_columns = """m.id, COALESCE(json_extract({0}, '$.state.metadata.name'), json_extract({0}, '$.state.input.id'))"""
+    for session_id, count, changed in db.execute(
+            "SELECT session_id, COUNT(*), MAX(time_updated) FROM session_message GROUP BY session_id").fetchall():
+        session, stamp = sessions.get(session_id), f"{_READER}:{count}:{changed}"
+        file = f"{path}#{session_id}"
+        if not session or store.db.execute("SELECT 1 FROM read_files WHERE path=? AND stamp=?", (file, stamp)).fetchone():
+            continue
+        root = session
+        while root["parent_id"] in sessions:
+            root = sessions[root["parent_id"]]
+        # A fork starts with a copy of the earlier messages, under new ids but with their old times.
+        since = session["time_created"] if session["fork_session_id"] else 0
+        tools = db.execute(
+            f"""SELECT m.seq, {skill_columns.format('c.value')} FROM session_message m, json_each(m.data, '$.content') c
+                WHERE m.session_id=? AND m.type='assistant' AND {loaded_skill.format('c.value')}""", (session_id,)).fetchall()
+        if split:
+            tools += db.execute(
+                f"""SELECT m.seq, {skill_columns.format('p.data')} FROM session_part p JOIN session_message m ON m.id=p.message_id
+                    WHERE p.session_id=? AND p.type='tool' AND {loaded_skill.format('p.data')}""", (session_id,)).fetchall()
+        loaded = {}
+        for seq, evidence, name in tools:
+            loaded.setdefault(seq, []).append((evidence, name))
+        rows = [dict(row) for row in db.execute(
+            """SELECT id, seq, type, time_created, json_extract(data, '$.cost') AS cost,
+                      json_extract(data, '$.model.providerID') AS provider, json_extract(data, '$.model.id') AS model,
+                      json_extract(data, '$.tokens.input') AS input, json_extract(data, '$.tokens.output') AS output,
+                      json_extract(data, '$.tokens.reasoning') AS reasoning, json_extract(data, '$.tokens.cache.read') AS read,
+                      json_extract(data, '$.tokens.cache.write') AS written,
+                      CASE type WHEN 'skill' THEN json_array(json_extract(data, '$.name')) WHEN 'user' THEN
+                          (SELECT json_group_array(json_extract(value, '$.name')) FROM json_each(data, '$.skills')) END AS skills
+               FROM session_message WHERE session_id=? AND time_created>=? ORDER BY seq""", (session_id, since))]
+        for row in rows:
+            row["timestamp"] = _iso(row["time_created"])
+        skill_uses, at_work = _follow_skills(
+            rows, lambda row: row["type"] == "user",
+            lambda row: [(row["id"], name) for name in json.loads(row["skills"] or "[]")] + loaded.get(row["seq"], []))
+        usage, events, previous_model = [], [], None
+        for row in rows:
+            if row["type"] not in ("assistant", "compaction") or row["input"] is None:
+                continue
+            tokens = row["input"], (row["output"] or 0) + (row["reasoning"] or 0), row["read"], row["written"]
+            cost, provenance = _opencode_cost(row["cost"], row["model"], *tokens)
+            evidence = f"message:{row['id']}"
+            usage.append(_usage(evidence, row["provider"], row["model"], row["timestamp"], input_tokens=tokens[0],
+                                output_tokens=tokens[1], cache_read_tokens=tokens[2], cache_write_tokens=tokens[3],
+                                total_tokens=_sum_known(*tokens), cost=cost)
+                         | {"cost_provenance": provenance, "thread": "" if root is session else session_id,
+                            "skill": at_work[id(row)]})
+            if row["model"] and row["model"] != previous_model:
+                previous_model = row["model"]
+                events.append({"evidence_id": evidence, "provider": row["provider"], "model": previous_model,
+                               "timestamp": row["timestamp"]})
+        if not usage:
+            continue
+        project, cwd = _source_project(store, root["directory"])
+        result["unattributed"] += project is None
+        result["usage_changed"] += store.save_session(
+            "opencode", root["id"], project, cwd, root["version"], _iso(root["time_created"]), rows[-1]["timestamp"],
+            usage, events, skill_uses=skill_uses)
+        result["sessions"] += 1
+        _mark_read(store, file, stamp, project)
 
 
 def collect_all(store: Store, sources: dict[str, list[str] | None] | None = None) -> dict:
     """Run verified collectors. A sources mapping limits collection to named sources."""
     collectors = {"codex": collect_codex, "claude": collect_claude, "pi": collect_pi,
-                  "antigravity": collect_antigravity}
+                  "antigravity": collect_antigravity, "opencode": collect_opencode}
     selected = collectors if sources is None else {name: collectors[name] for name in sources}
     return {name: collector(store, None if sources is None else sources[name])
             for name, collector in selected.items()}
@@ -1253,21 +1422,38 @@ def _hours(store: Store, period: str, key: str,
     return hours
 
 
+# The tokens a call sent. Only Codex counts the cached ones as input too.
+_PROMPT = """(COALESCE(u.input_tokens, 0) + CASE u.agent WHEN 'codex' THEN 0
+              ELSE COALESCE(u.cache_read_tokens, 0) + COALESCE(u.cache_write_tokens, 0) END)"""
+
+
 def _expired_caches(store: Store, where: str, params: list[str]) -> tuple[int, float]:
-    """Claude calls that had to store the chat again after a pause: how many, and what that cost
-    over reading it from the cache."""
+    """Calls that had to send the chat again after a pause: how many, and what that cost over reading it
+    from the cache."""
     rows = store.db.execute(
-        f"""SELECT u.model, u.cache_write_tokens AS written, u.cost_cache_write AS cost FROM (
+        f"""SELECT u.agent, u.model, u.prompt - u.cache_read_tokens AS sent,
+                   COALESCE(u.cost_input, 0) + COALESCE(u.cost_cache_write, 0) AS cost FROM (
               SELECT *, LAG(model) OVER thread AS last_model, LAG(timestamp) OVER thread AS last_timestamp,
-                     LAG(input_tokens + cache_read_tokens + cache_write_tokens) OVER thread AS last_prompt
-              FROM usage_records WHERE agent='claude' AND thread IS NOT NULL AND model <> '<synthetic>'
-              WINDOW thread AS (PARTITION BY session_id, thread ORDER BY datetime(timestamp), rowid)) u
+                     LAG(prompt) OVER thread AS last_prompt
+              FROM (SELECT u.rowid AS id, u.*, {_PROMPT} AS prompt FROM usage_records u
+                    WHERE thread IS NOT NULL AND model <> '<synthetic>')
+              WINDOW thread AS (PARTITION BY agent, session_id, thread ORDER BY datetime(timestamp), id)) u
             JOIN sessions s ON s.agent=u.agent AND s.session_id=u.session_id
-            WHERE u.model=u.last_model AND u.cost_cache_write IS NOT NULL
-              AND u.cache_write_tokens > 0.5 * u.last_prompt AND u.cache_read_tokens < 0.5 * u.last_prompt
+            WHERE u.model=u.last_model AND u.cost_cache_read IS NOT NULL
+              AND u.prompt - u.cache_read_tokens > 0.5 * u.last_prompt AND u.cache_read_tokens < 0.5 * u.last_prompt
               AND (julianday(u.timestamp) - julianday(u.last_timestamp)) * 86400 >
                   CASE WHEN u.cache_write_1h_tokens > 0 THEN 3600 ELSE 300 END{where}""", params).fetchall()
-    return len(rows), sum(row["cost"] - row["written"] * _claude_prices(row["model"])[2] / 1e6 for row in rows)
+    # Models without a list price here: what reading them from the cache cost elsewhere in the history.
+    paid = {(row["agent"], row["model"]): row["price"] for row in store.db.execute(
+        """SELECT agent, model, SUM(cost_cache_read) / SUM(cache_read_tokens) AS price FROM usage_records
+           WHERE cost_cache_read > 0 GROUP BY agent, model""")} if rows else {}
+    count, cost = 0, 0.0
+    for row in rows:
+        prices = _claude_prices(row["model"]) or _other_prices(row["model"])
+        price = prices[2] / 1e6 if prices else paid.get((row["agent"], row["model"]))
+        if price is not None and row["cost"] > row["sent"] * price:
+            count, cost = count + 1, cost + row["cost"] - row["sent"] * price
+    return count, cost
 
 
 def _why(store: Store, period: str, projects: str | list[str] | None = None) -> dict | None:
@@ -1279,11 +1465,10 @@ def _why(store: Store, period: str, projects: str | list[str] | None = None) -> 
         f"""SELECT SUM(u.cost_total) AS total, MAX(u.cost_provenance='estimated') AS estimated,
                    SUM(u.cost_cache_read) AS read, SUM(u.cost_cache_write) AS written,
                    SUM(u.cost_output) AS output, SUM(u.cost_input) AS input,
-                   SUM(CASE WHEN COALESCE(u.input_tokens, 0) + COALESCE(u.cache_read_tokens, 0)
-                                 + COALESCE(u.cache_write_tokens, 0) > 100000 THEN u.cost_total END) AS long,
+                   SUM(CASE WHEN {_PROMPT} > 100000 AND u.cache_read_tokens > 0 THEN u.cost_cache_read
+                       * MIN(u.cache_read_tokens, {_PROMPT} - 100000) / u.cache_read_tokens END) AS long,
                    SUM(CASE WHEN u.thread <> '' THEN u.cost_total END) AS subagents,
-                   MAX(u.agent='claude' AND u.thread IS NULL) AS incomplete,
-                   date(MIN(CASE WHEN u.thread IS NOT NULL THEN datetime(u.timestamp) END), 'localtime') AS known
+                   COALESCE(SUM(CASE WHEN u.thread IS NOT NULL THEN u.cost_total END), 0) AS known
             {source}""", params).fetchone()
     if (row["total"] or 0) < 0.005:
         return None
@@ -1291,17 +1476,19 @@ def _why(store: Store, period: str, projects: str | list[str] | None = None) -> 
     kinds = [("Reading the chat so far from the cache", row["read"]), ("Storing the chat in the cache", row["written"]),
              ("Answers and thinking", row["output"]), ("Input outside the cache", row["input"])]
     kinds.append(("Not broken down", row["total"] - sum(cost or 0 for _name, cost in kinds)))
-    causes = [("Requests with more than 100k tokens", row["long"]), ("Claude Code subagents", row["subagents"]),
-              (f"Claude Code cache expired in a pause ({expired}x)", expired_cost)]
-    shown = lambda parts: [(name, f"{'≈' if row['estimated'] else ''}${cost:,.2f}", cost / row["total"])
-                           for name, cost in parts if cost and cost >= 0.005]
+    # Subagents and pauses have their share of the cost for which they are known.
+    causes = [("Rereading chats beyond 100k tokens", row["long"]), ("Subagents", row["subagents"], row["known"]),
+              (f"Cache expired in a pause ({expired}x)", expired_cost, row["known"])]
+    shown = lambda parts: [(name, f"{'≈' if row['estimated'] else ''}${cost:,.2f}", cost / (whole[0] if whole else row["total"]))
+                           for name, cost, *whole in parts if cost and cost >= 0.005]
     notes = []
-    if shown(causes):
-        if expired:
-            notes.append("After a long pause, a new chat costs less than continuing a long one.")
-        if row["incomplete"]:
-            notes.append(f"Subagents and pauses are known from {row['known']}." if row["known"]
-                         else "Subagents and pauses aren't known for this period.")
+    if expired_cost >= 0.005:
+        notes.append("After a long pause, a new chat costs less than continuing a long one.")
+    if row["known"] < 0.005:
+        notes.append("Subagents and pauses aren't known for this period.")
+    elif row["total"] - row["known"] >= 0.005:
+        notes.append(f"Subagents and pauses are known for {row['known'] / row['total']:.0%} of the cost; "
+                     "their shares are of that part.")
     return {"parts": shown(kinds), "causes": shown(causes), "notes": notes}
 
 
@@ -1552,7 +1739,7 @@ def _report(store: Store, period: str, projects: str | list[str] | None, name: s
     return report
 
 
-SOURCES = ("codex", "claude", "pi", "antigravity")
+SOURCES = ("codex", "claude", "pi", "antigravity", "opencode")
 
 
 def _add_period(parser: argparse.ArgumentParser) -> None:

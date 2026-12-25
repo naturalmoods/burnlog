@@ -21,6 +21,7 @@ from burnlog import (
     collect_antigravity,
     collect_claude,
     collect_codex,
+    collect_opencode,
     collect_pi,
     _claude_cost,
     _period_bounds,
@@ -419,8 +420,8 @@ class BurnLogTests(unittest.TestCase):
         why = self.report("why")
         # 470k written at $8 and 200k read at $0.20 per million
         self.assertRegex(why, r"Storing the chat in the cache +≈\$3\.76 +99%")
-        self.assertRegex(why, r"more than 100k tokens +≈\$3\.24")
-        self.assertRegex(why, r"subagents +≈\$0\.40")
+        self.assertRegex(why, r"beyond 100k tokens +≈\$0\.02")  # 100k of 200k * 0.20
+        self.assertRegex(why, r"Subagents +≈\$0\.40")
         self.assertRegex(why, r"in a pause \(1x\) +≈\$1\.56")  # 200k * (8 - 0.20)
         self.assertNotIn("known", why)
         self.assertNotIn("Not broken down", why)
@@ -593,15 +594,120 @@ class BurnLogTests(unittest.TestCase):
         with Store(self.database) as store:
             self.assertEqual(1, collect_antigravity(store, log)["unattributed"])
             db = sqlite3.connect(root / "conversation_summaries.db")
-            db.execute("CREATE TABLE conversation_summaries (conversation_id TEXT, workspace_uris TEXT)")
-            db.execute("INSERT INTO conversation_summaries VALUES (?, ?)",
+            db.execute("CREATE TABLE conversation_summaries (conversation_id TEXT, workspace_uris TEXT, parent_conversation_id TEXT)")
+            db.execute("INSERT INTO conversation_summaries VALUES (?, ?, 'parent')",
                        ("conversation-1", json.dumps([self.repo.as_uri()])))
             db.commit()
             db.close()
             result = collect_antigravity(store, log)
-            self.assertEqual((0, 0), (result["unattributed"], result["usage_changed"]))
+            self.assertEqual((0, 1), (result["unattributed"], result["usage_changed"]))  # now known as a subagent
             self.assertIsNotNone(store.sessions()[0]["project_id"])
+            self.assertEqual("conversation-1", store.usage("antigravity", "conversation-1")[0]["thread"])
             self.assertEqual(63, store.usage("antigravity", "conversation-1")[0]["total_tokens"])
+
+    def test_opencode_sessions_are_collected(self):
+        self.repo = self.root / "repo"
+        init_repo(self.repo)
+        path = self.root / "opencode.db"
+        db = sqlite3.connect(path)
+        db.executescript("""
+            CREATE TABLE session_v2 (id TEXT, parent_id TEXT, fork_session_id TEXT, directory TEXT, version TEXT, time_created INTEGER);
+            CREATE TABLE session_message (id TEXT, session_id TEXT, type TEXT, seq INTEGER, time_created INTEGER, time_updated INTEGER, data TEXT);
+            CREATE TABLE session_part (message_id TEXT, session_id TEXT, ordinal INTEGER, type TEXT, data TEXT);""")
+        start = 1790000000000
+
+        def session(name, minute, parent=None, fork=None):
+            db.execute("INSERT INTO session_v2 VALUES (?, ?, ?, ?, '2.6.7', ?)",
+                       (name, parent, fork, str(self.repo), start + minute * 60000))
+
+        def message(name, session, seq, minute, model=None, cost=0, **data):
+            if model:
+                data |= {"model": {"id": model, "providerID": "p"}, "cost": cost, "content": data.get("content", []),
+                         "tokens": {"input": 400000, "output": 30000, "reasoning": 20000, "cache": {"read": 600000, "write": 0}}}
+            at = start + minute * 60000
+            db.execute("INSERT INTO session_message VALUES (?, ?, ?, ?, ?, ?, ?)",
+                       (name, session, "assistant" if model else "user", seq, at, at, json.dumps(data)))
+
+        def skill(name):
+            return {"type": "tool", "id": f"call-{name}", "name": "skill",
+                    "state": {"status": "completed", "input": {"id": name}, "metadata": {"name": name}}}
+
+        session("root", 0)
+        message("m1", "root", 1, 0, text="secret prompt")
+        message("m2", "root", 2, 1, "gpt-6.1-sol", 2.72)
+        db.execute("INSERT INTO session_part VALUES ('m2', 'root', 0, 'tool', ?)", (json.dumps(skill("demo")),))
+        message("m3", "root", 3, 2, "unlisted", 1.5, content=[skill("inline")])
+        message("m4", "root", 4, 3, "unlisted")
+        session("child", 2, parent="root")
+        message("c1", "child", 1, 2, "vendor/gemini-4-neon")
+        session("fork", 10, fork="root")
+        message("f2", "fork", 2, 1, "gpt-6.1-sol", 2.72)
+        message("f3", "fork", 3, 11, "gpt-6.1-sol", 2.72)
+        db.commit()
+        with Store(self.root / "xdg/burnlog/burnlog.sqlite3") as store:
+            self.assertEqual({"files": 1, "sessions": 3, "usage_changed": 5, "incomplete": 0, "unattributed": 0}, collect_opencode(store, path))
+            self.assertEqual(0, collect_opencode(store, path)["sessions"])
+            message("m5", "root", 5, 4, "gpt-6.1-sol", 2.72)
+            db.commit()
+            self.assertEqual(1, collect_opencode(store, path)["usage_changed"])
+            self.assertEqual(["fork", "root"], sorted(s["session_id"] for s in store.sessions()))
+            usage = {row["evidence_id"][8:]: row for row in store.usage("opencode", "root")}
+            first = usage["m2"]
+            self.assertEqual((50000, 1050000, "recorded", ""), (
+                first["output_tokens"], first["total_tokens"], first["cost_provenance"], first["thread"]))
+            # The recorded total, split like the list price of a prompt over 272k tokens: 1.6 + 0.75 + 0.12
+            self.assertAlmostEqual(2.72, first["cost_total"])
+            self.assertAlmostEqual(2.72 * 1.6 / 2.47, first["cost_input"])
+            self.assertEqual((1.5, None), (usage["m3"]["cost_total"], usage["m3"]["cost_input"]))
+            self.assertEqual((None, "unavailable"), (usage["m4"]["cost_total"], usage["m4"]["cost_provenance"]))
+            self.assertEqual((None, "demo", "inline"), tuple(usage[m]["skill"] for m in ("m2", "m3", "m4")))
+            self.assertEqual(("child", "estimated"), (usage["c1"]["thread"], usage["c1"]["cost_provenance"]))
+            self.assertAlmostEqual(0.4 * 3 + 0.05 * 15 + 0.6 * 0.15, usage["c1"]["cost_total"])
+            self.assertEqual(["message:f3"], [row["evidence_id"] for row in store.usage("opencode", "fork")])
+            self.assertNotIn("secret prompt", "\n".join(store.db.iterdump()))
+            old = self.root / "old.db"
+            sqlite3.connect(old).close()
+            self.assertEqual(1, collect_opencode(store, old)["incomplete"])
+        db.close()
+        self.assertRegex(self.report("why"), r"Subagents +≈\$2\.04")
+
+    def test_causes_are_found_for_every_agent(self):
+        self.repo = self.root / "repo"
+        init_repo(self.repo)
+        # Codex counts the cached 200k as input too; after ten minutes everything is sent again.
+        rows = [{"type": "session_meta", "payload": {"id": "sub", "session_id": "root", "cwd": str(self.repo)}},
+                {"type": "turn_context", "payload": {"turn_id": "t", "model": "gpt-6.1-sol"}}]
+        rows += [{"type": "token_usage_record", "timestamp": f"2026-10-01T00:{minute}:00Z", "payload": {
+            "turn_id": "t", "response_id": f"r{minute}", "usage": {
+                "input_tokens": 200000, "cached_input_tokens": cached, "output_tokens": 0, "total_tokens": 200000}}}
+            for minute, cached in ((10, 200000), (20, 0))]
+        codex = self.root / "codex.jsonl"
+        codex.write_text("\n".join(map(json.dumps, rows)) + "\n")
+        # A model without a list price: its own recorded prices tell what the cache would have cost.
+        header = {"type": "session", "id": "child", "timestamp": "2026-10-01T00:00:00Z", "cwd": str(self.repo), "parentSession": "x"}
+        rows = [header] + [{"type": "message", "id": f"m{minute}", "timestamp": f"2026-10-01T00:{minute}:00Z", "message": {
+            "role": "assistant", "model": "other", "usage": {"input": given, "output": 0, "cacheRead": read, "cacheWrite": 0,
+                "totalTokens": given + read, "cost": {"input": given * 1e-5, "output": 0, "cacheRead": read * 1e-6,
+                                                       "cacheWrite": 0, "total": given * 1e-5 + read * 1e-6}}}}
+            for minute, given, read in ((10, 0, 100000), (20, 100000, 0))]
+        pi, fork = self.root / "pi.jsonl", self.root / "fork.jsonl"
+        pi.write_text("\n".join(map(json.dumps, rows)) + "\n")
+        fork.write_text("\n".join(map(json.dumps, [header | {"id": "fork", "timestamp": "2026-10-01T00:30:00Z"}, *rows[1:],
+                                              rows[2] | {"id": "own", "timestamp": "2026-10-01T00:31:00Z"}])) + "\n")
+        with Store(self.root / "xdg/burnlog/burnlog.sqlite3") as store:
+            collect_codex(store, codex)
+            self.assertEqual("sub", store.usage("codex", "root")[0]["thread"])
+            why = self.report("why")
+            # 100k * 0.10 reread; 200k * (2 - 0.10) sent again
+            self.assertRegex(why, r"beyond 100k tokens +≈\$0\.01")
+            self.assertRegex(why, r"Subagents +≈\$0\.42 +100%")
+            self.assertRegex(why, r"in a pause \(1x\) +≈\$0\.38")
+            collect_pi(store, pi)
+            self.assertEqual({"child"}, {row["thread"] for row in store.usage("pi", "child")})
+            self.assertRegex(self.report("why"), r"in a pause \(2x\) +≈\$1\.28")  # and 100k * (10 - 1)
+            collect_pi(store, fork)
+            usage = store.db.execute("SELECT session_id, thread FROM usage_records WHERE agent='pi'").fetchall()
+            self.assertIn(("fork", ""), [tuple(row) for row in usage])
 
     def test_open_projects_follow_local_herdr_terminals(self):
         opened, closed, remote = (self.root / name for name in ("opened", "closed", "remote"))
