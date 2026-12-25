@@ -71,6 +71,8 @@ The Timeline lists the stretches of work between pauses of more than 5 minutes: 
 
 All of it, like the rest, covers the chosen period; pick All time for the whole session.
 
+![A session: its cost, with the calls that found an expired cache in red, and the stretches of work between pauses](session.png)
+
 The title is the one the agent gave the session, or you did. BurnLog reads it from the agent's own files each time and doesn't store it, so a session whose transcript is gone is an "Untitled session" and has no command to continue it. In the list such a session shows its branch, if it had one.
 
 ## Reading the numbers
